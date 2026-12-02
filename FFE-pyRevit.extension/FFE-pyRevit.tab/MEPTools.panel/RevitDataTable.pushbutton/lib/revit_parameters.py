@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Purpose: capture every Space instance/type parameter for Loadwise coordination.
-Behaviors: display-unit values, explicit empty/unavailable values and unique names.
+Behaviors: display-unit values, explicit empty/unavailable values and unique names,
+plus each Space's boundary outline (space_outlines).
 Revit API: 2025/2026; call only in an API context, returning JSON data only.
 Design: discover definitions before reading selected Spaces so duplicate names get
 stable keys across group syncs. Table columns never control parameter extraction.
@@ -9,6 +10,7 @@ import hashlib
 import math
 
 from revit_data_table import BuildParameterDescriptor, IdText, StringTypes
+from space_outlines import ReadOutline
 
 
 def ParameterNames(definitions):
@@ -143,7 +145,7 @@ def SyncParameterSteps(document, rows, db, allRows=None):
         if selected:
             entries[uniqueId] = found
     names = ParameterNames(definitions)
-    spaces, catalog, unavailable = {}, {}, 0
+    spaces, catalog, outlines, unavailable = {}, {}, {}, 0
     for index, row in enumerate(rows):
         yield ("values", index + 1, len(rows), row)
         uniqueId = row["uniqueId"]
@@ -177,5 +179,11 @@ def SyncParameterSteps(document, rows, db, allRows=None):
                                  "group": group[:100], "isShared": definition["parameterType"] == "Shared Parameter",
                                  "isType": definition["isType"]}
         spaces[uniqueId] = values
+        # The boundary lets Loadwise suggest splits and combines. A Space whose boundary cannot be read is still
+        # synced, without an outline, so Loadwise keeps the one it had.
+        try:
+            outlines[uniqueId] = ReadOutline(document.GetElement(uniqueId), db)
+        except Exception as error:
+            issues.append("Space {0}: boundary unavailable ({1}); its outline was not sent.".format(row["id"], error))
     yield {"spaces": spaces, "catalog": sorted(catalog.values(), key=lambda item: item["name"]),
-           "issues": issues, "skippedCount": len(failed), "unavailableCount": unavailable}
+           "outlines": outlines, "issues": issues, "skippedCount": len(failed), "unavailableCount": unavailable}

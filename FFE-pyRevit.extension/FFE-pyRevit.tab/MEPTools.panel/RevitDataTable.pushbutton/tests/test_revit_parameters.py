@@ -31,6 +31,13 @@ class FullParameterTests(unittest.TestCase):
         self.db.LabelUtils.GetLabelForSymbol = lambda symbol: 'CFM'
         self.db.LabelUtils.GetLabelForUnit = lambda unit: 'Cubic feet per minute'
         self.rows = [{'id': str(self.space.Id.Value), 'uniqueId': self.space.UniqueId}]
+        # A 10 ft square boundary, one segment per side.
+        self.db.SpatialElementBoundaryOptions = NS
+        self.db.SpatialElementBoundaryLocation = NS(Finish='finish')
+        corners = [(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)]
+        sides = [NS(GetCurve=lambda a=a, b=b: NS(Tessellate=lambda: [NS(X=a[0], Y=a[1]), NS(X=b[0], Y=b[1])]))
+                 for a, b in zip(corners, corners[1:])]
+        self.space.GetBoundarySegments = lambda options: [sides] if options.SpatialElementBoundaryLocation == 'finish' else []
 
     def test_hidden_instance_and_type_parameters_are_collected_without_table_selection(self):
         flow = fixture.Parameter(-30, 'Specified Supply Airflow', 'Double', 2, 'spec:flow', '120 CFM')
@@ -87,6 +94,22 @@ class FullParameterTests(unittest.TestCase):
         self.assertEqual(1, data['skippedCount'])
         self.assertNotIn('deleted', data['spaces'])
         self.assertTrue(any('Space skipped' in issue for issue in data['issues']))
+
+    def test_boundary_outlines_are_read_and_an_unreadable_boundary_only_drops_the_outline(self):
+        data = CollectSyncParameters(self.document, self.rows, self.db)
+        self.assertEqual({self.space.UniqueId: {'loops': [[[0, 0], [10, 0], [10, 10], [0, 10]]]}}, data['outlines'])
+        self.space.Location = None
+        self.assertEqual({self.space.UniqueId: None}, CollectSyncParameters(self.document, self.rows, self.db)['outlines'],
+                         'an unplaced Space clears its outline')
+        self.space.Location = object()
+        def broken(options):
+            raise ValueError('boundary failure')
+        self.space.GetBoundarySegments = broken
+        self.space.Parameters = [fixture.Parameter(31, 'Notes', 'String', 'kept')]
+        data = CollectSyncParameters(self.document, self.rows, self.db)
+        self.assertEqual({}, data['outlines'])
+        self.assertEqual('kept', data['spaces'][self.space.UniqueId]['Notes']['v'])
+        self.assertTrue(any('boundary unavailable' in issue for issue in data['issues']))
 
     def test_long_text_is_bounded_with_a_warning_and_empty_text_is_preserved(self):
         self.space.Parameters = [fixture.Parameter(31, 'Notes', 'String', 'x' * 2001),

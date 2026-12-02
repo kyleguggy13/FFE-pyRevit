@@ -7,7 +7,7 @@ or model data. The retired v2 model UUID is never treated as a project UUID.
 """
 import uuid
 
-from revit_spaces import SpacesSnapshot, _catalog
+from revit_spaces import ChunkSpaces, SpacesSnapshot, _catalog
 from saved_tables import RevitTableStore
 
 CLOUD_PROJECT_SCHEMA_GUID = "711c7777-907c-4c60-9ea7-35e7567465de"
@@ -72,7 +72,10 @@ def PrepareSync(snapshot, projectId, groupIds=None, parameterData=None):
                              "catalog": snapshot.get("syncParameterCatalog", []), "issues": [],
                              "skippedCount": 0, "unavailableCount": 0}
     warnings.extend(data["issues"])
-    enriched = [dict(row, parameters=data["spaces"][row["uniqueId"]])
+    # Outlines ride along when they were read; a Space without one keeps the outline Loadwise already has.
+    outlines = data.get("outlines", {})
+    enriched = [dict(row, parameters=data["spaces"][row["uniqueId"]],
+                     **({"outline": outlines[row["uniqueId"]]} if row["uniqueId"] in outlines else {}))
                 for row in rows if row["uniqueId"] in data["spaces"]]
     spaces = SpacesSnapshot(enriched)
     if not spaces:
@@ -86,10 +89,11 @@ def PrepareSync(snapshot, projectId, groupIds=None, parameterData=None):
     # A partial/group scan must never mark other groups or unreadable Spaces missing.
     complete = scope["allSpaces"] and not skipped
     chunks = []
-    for start in range(0, len(spaces), 200):
-        chunk = {"projectId": projectId, "syncId": syncId, "spaces": spaces[start:start + 200],
-                 "final": bool(complete and start + 200 >= len(spaces))}
-        if start == 0:
+    groups = ChunkSpaces(spaces, 200)
+    for index, group in enumerate(groups):
+        chunk = {"projectId": projectId, "syncId": syncId, "spaces": group,
+                 "final": bool(complete and index == len(groups) - 1)}
+        if index == 0:
             chunk["parameters"] = catalog
         chunks.append(chunk)
     return {"reviewId": str(uuid.uuid4()), "request": {"projectId": projectId, "spaces": spaces},

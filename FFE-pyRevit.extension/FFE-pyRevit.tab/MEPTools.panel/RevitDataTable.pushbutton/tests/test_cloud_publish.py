@@ -156,6 +156,27 @@ class PublishTests(unittest.TestCase):
         self.assertFalse(cloud.PrepareSync(data, PROJECT)['chunks'][-1]['final'])
 
 
+    def test_outlines_are_sent_when_read_and_chunks_stay_small(self):
+        data = snapshot()
+        data['rows'] = [dict(data['rows'][0], uniqueId=str(i)) for i in range(14)]
+        square = {'loops': [[[0, 0], [10, 0], [10, 10], [0, 10]]]}
+        big = {'loops': [[[i, i % 2] for i in range(2000)], [[i, i % 2] for i in range(2000)], [[i, 1 + i % 2] for i in range(1000)]]}
+        outlines = dict({'0': square, '1': None}, **{str(i): big for i in range(2, 13)})
+        review = cloud.PrepareSync(data, PROJECT, parameterData={
+            'spaces': {row['uniqueId']: {} for row in data['rows']}, 'catalog': [], 'issues': [],
+            'skippedCount': 0, 'unavailableCount': 0, 'outlines': outlines})
+        spaces = review['request']['spaces']
+        self.assertEqual(square, spaces[0]['outline'])
+        self.assertIsNone(spaces[1]['outline'], 'a Space that is not enclosed clears its outline')
+        self.assertNotIn('outline', spaces[13], 'an unread boundary keeps the outline Loadwise has')
+        # 50,000 outline points at most per request: eleven 5,000-point Spaces do not fit in one.
+        self.assertEqual([11, 3], [len(chunk['spaces']) for chunk in review['chunks']])
+        self.assertEqual([False, True], [chunk['final'] for chunk in review['chunks']])
+        bad = dict(outlines, **{'0': {'loops': [[[0, 0], [1, float('nan')], [1, 1]]]}})
+        with self.assertRaises(ValueError):
+            cloud.PrepareSync(data, PROJECT, parameterData={'spaces': {row['uniqueId']: {} for row in data['rows']},
+                              'catalog': [], 'issues': [], 'skippedCount': 0, 'unavailableCount': 0, 'outlines': bad})
+
 
 class IdentityTests(unittest.TestCase):
     def setUp(self):

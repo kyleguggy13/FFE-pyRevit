@@ -82,7 +82,9 @@ def SyncSpaces(client, project_id, rows, space_type_id=None):
 
 # ---------------------------------------------------------------- full-parameter snapshot (push_revit_spaces)
 # Rows: {'uniqueId', 'id' (element ID string), 'number', 'name', 'level',
-#        'parameters': {parameter name: {'v': value in display units, 's': display string}}}.
+#        'parameters': {parameter name: {'v': value in display units, 's': display string}},
+#        'outline' (optional): {'loops': [[[x, y], ...], ...]} in feet, the outer loop first, or None}.
+# A row without 'outline' leaves the outline Loadwise has; 'outline': None clears it (the Space is not enclosed).
 # Values are numbers already converted to the model's display units (ft², ft³, CFM, Btu/h ...), strings,
 # booleans or None. The catalog lists each parameter once: {'name', 'storageType', 'unit', 'group',
 # 'isShared', 'isType'}.
@@ -139,6 +141,56 @@ def _catalog(items):
     return catalog
 
 
+MAX_OUTLINE_LOOPS, MAX_LOOP_POINTS, MAX_OUTLINE_POINTS = 50, 2000, 5000
+MAX_CHUNK_POINTS = 50000
+
+
+def _outline(value, label):
+    """The same limits as Loadwise: 1-50 loops of 3-2000 [x, y] points, 5000 in all, finite, |v| <= 1e7."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != set(('loops',)) or not isinstance(value['loops'], list):
+        raise ValueError('{0} outline must be {{"loops": [[[x, y], ...], ...]}}.'.format(label))
+    loops = value['loops']
+    if not 1 <= len(loops) <= MAX_OUTLINE_LOOPS:
+        raise ValueError('{0} outline must have 1 to {1} loops.'.format(label, MAX_OUTLINE_LOOPS))
+    result, total = [], 0
+    for loop in loops:
+        if not isinstance(loop, list) or not 3 <= len(loop) <= MAX_LOOP_POINTS:
+            raise ValueError('{0} outline loops must have 3 to {1} points.'.format(label, MAX_LOOP_POINTS))
+        total += len(loop)
+        if total > MAX_OUTLINE_POINTS:
+            raise ValueError('{0} outline has more than {1} points.'.format(label, MAX_OUTLINE_POINTS))
+        points = []
+        for point in loop:
+            if (not isinstance(point, (list, tuple)) or len(point) != 2
+                    or any(isinstance(v, bool) or not isinstance(v, NUMBER_TYPES) or v != v or abs(v) > 1e7 for v in point)):
+                raise ValueError('{0} outline points must be [x, y] finite numbers.'.format(label))
+            points.append([point[0], point[1]])
+        result.append(points)
+    return {'loops': result}
+
+
+def _points(space):
+    outline = space.get('outline')
+    return sum(len(loop) for loop in outline['loops']) if outline else 0
+
+
+def ChunkSpaces(spaces, size=200, max_points=MAX_CHUNK_POINTS):
+    """Split the Spaces into requests of at most `size` Spaces and about `max_points` outline points."""
+    chunks, current, points = [], [], 0
+    for space in spaces:
+        count = _points(space)
+        if current and (len(current) >= size or points + count > max_points):
+            chunks.append(current)
+            current, points = [], 0
+        current.append(space)
+        points += count
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 def SpacesSnapshot(rows):
     """Validate every row and return the push_revit_spaces 'spaces' list. Raises ValueError before any request."""
     spaces = []
@@ -160,6 +212,8 @@ def SpacesSnapshot(rows):
                  'parameters': _parameters(row.get('parameters'), 'Space ' + unique_id)}
         if element_id:
             space['elementId'] = _text(element_id, 'Element ID', 30)
+        if 'outline' in row:
+            space['outline'] = _outline(row['outline'], 'Space ' + unique_id)
         spaces.append(space)
     return spaces
 
@@ -177,10 +231,10 @@ def PushSpaces(client, project_id, rows, catalog=None, chunk_size=200, sync_id=N
     parameters = _catalog(catalog)
     sync_id = sync_id or str(uuid.uuid4())
     totals = {'created': 0, 'updated': 0, 'unchanged': 0, 'newlyMissing': [], 'sync': None, 'chunks': 0}
-    starts = list(range(0, len(spaces), chunk_size))
-    for index, start in enumerate(starts):
-        request = {'projectId': project_id, 'syncId': sync_id, 'spaces': spaces[start:start + chunk_size],
-                   'final': index == len(starts) - 1}
+    chunks = ChunkSpaces(spaces, chunk_size)
+    for index, chunk in enumerate(chunks):
+        request = {'projectId': project_id, 'syncId': sync_id, 'spaces': chunk,
+                   'final': index == len(chunks) - 1}
         if index == 0 and parameters:
             request['parameters'] = parameters
         result = client.push_revit_spaces(request)
