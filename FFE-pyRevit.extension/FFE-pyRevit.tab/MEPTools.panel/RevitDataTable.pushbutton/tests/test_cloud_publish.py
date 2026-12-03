@@ -31,6 +31,9 @@ rpc = load('ffe_supabase')
 PROJECT = '00000000-0000-4000-8000-000000000002'
 HEAD = '00000000-0000-4000-8000-000000000004'
 SPACE = 'space-unique'
+MODEL = {'modelId': '00000000-0000-4000-8000-000000000010', 'modelName': 'Clinic_MEP', 'source': 'central'}
+OTHER_MODEL = {'modelId': '00000000-0000-4000-8000-000000000011', 'modelName': 'Clinic_MEP copy',
+               'connectedAt': '2026-11-30T15:04:05Z', 'connectedBy': 'Another user'}
 
 
 def snapshot():
@@ -178,6 +181,108 @@ class PublishTests(unittest.TestCase):
                               'catalog': [], 'issues': [], 'skippedCount': 0, 'unavailableCount': 0, 'outlines': bad})
 
 
+def document(path='', central=None, cloud=None, title='Clinic_MEP_jsmith'):
+    """A Revit document reduced to what ReadModelIdentity reads."""
+    def cloudPath():
+        if isinstance(cloud, Exception):
+            raise cloud
+        return cloud
+    return mock.Mock(Title=title, PathName=path, IsModelInCloud=cloud is not None, IsWorkshared=central is not None,
+                     GetWorksharingCentralModelPath=lambda: central, GetCloudModelPath=cloudPath)
+
+
+DB = mock.Mock(ModelPathUtils=mock.Mock(ConvertModelPathToUserVisiblePath=lambda path: path))
+
+
+class ModelIdentityTests(unittest.TestCase):
+    def test_model_id_follows_where_the_model_lives(self):
+        central = cloud.ReadModelIdentity(document('C:\\Users\\js\\Clinic_MEP_jsmith.rvt',
+                                                   central='\\\\server\\Jobs\\2601\\Clinic_MEP.rvt'), DB)
+        self.assertEqual(('central', 'Clinic_MEP'), (central['source'], central['modelName']))
+        otherUser = cloud.ReadModelIdentity(document('D:\\Local\\Clinic_MEP_kg.rvt',
+                                                     central='//SERVER/jobs/2601/clinic_mep.RVT'), DB)
+        self.assertEqual(central['modelId'], otherUser['modelId'], "every user's local copy is the same model")
+        copy = cloud.ReadModelIdentity(document('\\\\server\\Jobs\\2655\\Clinic_MEP.rvt'), DB)
+        self.assertEqual('file', copy['source'])
+        self.assertNotEqual(central['modelId'], copy['modelId'], 'a copy saved for another job is a different model')
+        self.assertEqual(5, uuid.UUID(copy['modelId']).version)
+        self.assertEqual(copy['modelId'], cloud.ModelIdFromPath(' \\\\Server\\jobs\\2655\\clinic_mep.rvt '))
+        accented = cloud.ReadModelIdentity(document('C:\\Projets\\Clinique_\u00e9t\u00e9.rvt'), DB)
+        self.assertEqual('Clinique_\u00e9t\u00e9', accented['modelName'])
+        self.assertIsNone(cloud.ReadModelIdentity(document(''), DB), 'an unsaved model has no ID yet')
+
+    def test_cloud_models_use_the_cloud_model_guid(self):
+        guid = '6e1f3c2a-0d4b-4a7e-9c55-21a0f4b8d901'
+        model = cloud.ReadModelIdentity(document('Autodesk Docs://Clinic/Clinic_MEP.rvt',
+                                                 cloud=mock.Mock(GetModelGUID=lambda: guid), title='Clinic_MEP'), DB)
+        self.assertEqual({'modelId': guid, 'modelName': 'Clinic_MEP', 'source': 'cloud'}, model)
+        with self.assertRaisesRegex(ValueError, 'cloud model'):
+            cloud.ReadModelIdentity(document(cloud=RuntimeError('offline')), DB)
+
+    def test_every_chunk_carries_the_model_and_replace_is_sent_once(self):
+        data = snapshot()
+        data['rows'] = [dict(data['rows'][0], uniqueId=str(i)) for i in range(401)]
+        review = cloud.PrepareSync(data, PROJECT, model=MODEL)
+        self.assertEqual([MODEL['modelId']] * 3, [chunk['modelId'] for chunk in review['chunks']])
+        self.assertEqual(['Clinic_MEP'] * 3, [chunk['modelName'] for chunk in review['chunks']])
+        self.assertNotIn('modelId', cloud.PrepareSync(snapshot(), PROJECT)['chunks'][0])
+        client = mock.Mock()
+        client.push_revit_spaces.side_effect = [OSError('Connection closed'), {'created': 200, 'updated': 0, 'unchanged': 0},
+                                                {'created': 200, 'updated': 0, 'unchanged': 0},
+                                                {'created': 1, 'updated': 0, 'unchanged': 0, 'newlyMissing': []}]
+        review['replaceModel'] = True
+        with self.assertRaises(OSError):
+            cloud.SyncReview(client, review)
+        cloud.SyncReview(client, review)
+        sent = [call.args[0] for call in client.push_revit_spaces.call_args_list]
+        self.assertEqual([True, True, None, None], [chunk.get('replaceModel') for chunk in sent],
+                         'a retried first chunk still replaces; later chunks come from the connected model')
+        self.assertNotIn('replaceModel', review['chunks'][0], 'the frozen chunks are never changed')
+
+    def test_model_errors_from_loadwise_become_clear_messages(self):
+        review = cloud.PrepareSync(snapshot(), PROJECT, model=MODEL)
+        for code, text in (('MODEL_MISMATCH', 'Another Revit model'), ('MODEL_ID_REQUIRED', 'Save the model')):
+            client = mock.Mock()
+            client.push_revit_spaces.side_effect = rpc.RpcError(code, '22023', 400)
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, text):
+                cloud.SyncReview(client, review)
+        client.push_revit_spaces.side_effect = rpc.RpcError('INVALID_OUTLINE', '22023', 400)
+        with self.assertRaises(rpc.RpcError):
+            cloud.SyncReview(client, review)
+
+    def test_preview_reports_the_connected_model_before_anything_is_sent(self):
+        review = cloud.PrepareSync(snapshot(), PROJECT, model=MODEL)
+        client = mock.Mock()
+        client.get_revit_model.return_value = {'ok': True, 'model': OTHER_MODEL, 'sync': {'spaceCount': 40}}
+        cloud.CheckConnectedModel(client, review)
+        summary = cloud.PreviewSummary(review)
+        self.assertEqual((True, OTHER_MODEL, 0, MODEL), (summary['modelConflict'], summary['connectedModel'],
+                                                         summary['unrecordedSpaceCount'], summary['model']))
+        client.get_revit_model.return_value = {'ok': True, 'model': dict(OTHER_MODEL, modelId=MODEL['modelId']), 'sync': None}
+        self.assertFalse(cloud.CheckConnectedModel(client, review)['modelConflict'])
+        client.get_revit_model.return_value = {'ok': True, 'model': None, 'sync': {'spaceCount': 40}}
+        cloud.CheckConnectedModel(client, review)
+        self.assertEqual((False, 40), (review['modelConflict'], review['unrecordedSpaceCount']))
+        client.get_revit_model.return_value = {'ok': True, 'model': None, 'sync': None}
+        self.assertEqual(0, cloud.CheckConnectedModel(client, review)['unrecordedSpaceCount'])
+        client.push_revit_spaces.assert_not_called()
+        # A Loadwise database without the migration: sync as before, the server ignores the model fields.
+        client.get_revit_model.side_effect = rpc.RpcError('Could not find the function', 'PGRST202', 404)
+        self.assertFalse(cloud.CheckConnectedModel(client, cloud.PrepareSync(snapshot(), PROJECT, model=MODEL))['modelConflict'])
+        client.get_revit_model.side_effect = rpc.RpcError('Down', 'NETWORK_ERROR')
+        with self.assertRaises(rpc.RpcError):
+            cloud.CheckConnectedModel(client, review)
+
+    def test_release_asks_loadwise_only_with_a_model_id(self):
+        client = mock.Mock()
+        client.disconnect_revit_model.return_value = {'ok': True, 'disconnected': False, 'model': OTHER_MODEL}
+        self.assertEqual({'projectId': PROJECT, 'released': False}, cloud.ReleaseModel(client, PROJECT, MODEL))
+        client.disconnect_revit_model.assert_called_once_with({'projectId': PROJECT, 'modelId': MODEL['modelId']})
+        client.reset_mock()
+        self.assertEqual({'projectId': PROJECT, 'released': False}, cloud.ReleaseModel(client, PROJECT, None))
+        client.disconnect_revit_model.assert_not_called()
+
+
 class IdentityTests(unittest.TestCase):
     def setUp(self):
         self.host = fixtures.StoreHost()
@@ -221,6 +326,36 @@ class IdentityTests(unittest.TestCase):
         self.assertFalse(self.store.Ensure(PROJECT))
         with self.assertRaises(ValueError):
             self.store.Ensure(str(uuid.uuid4()))
+        self.assertEqual(PROJECT, self.store.Read())
+
+    def test_clear_removes_the_connection_so_another_project_can_be_chosen(self):
+        self.assertFalse(self.store.Clear())
+        self.assertEqual([], self.host.transactions, 'nothing to clear writes nothing')
+        self.store.Ensure(PROJECT)
+        self.assertTrue(self.store.Clear())
+        self.assertIsNone(self.store.Read())
+        self.assertEqual('Disconnect HVAC Data from Loadwise project', self.host.transactions[-1].name)
+        self.assertTrue(self.host.transactions[-1].disposed)
+        self.assertTrue(self.store.Ensure(HEAD))
+        self.assertEqual(HEAD, self.store.Read())
+
+    def test_clear_never_writes_a_readonly_or_unowned_model_and_rolls_back_failures(self):
+        self.store.Ensure(PROJECT)
+        count = len(self.host.transactions)
+        self.host.document.IsReadOnly = True
+        with self.assertRaises(ValueError):
+            self.store.Clear()
+        self.host.document.IsReadOnly = False
+        self.host.document.IsWorkshared = True
+        self.host.allowCheckout = False
+        with self.assertRaises(ValueError):
+            self.store.Clear()
+        self.assertEqual(count, len(self.host.transactions))
+        self.host.allowCheckout = True
+        self.host.commitFails = True
+        with self.assertRaises(ValueError):
+            self.store.Clear()
+        self.assertTrue(self.host.transactions[-1].rolledBack)
         self.assertEqual(PROJECT, self.store.Read())
 
 

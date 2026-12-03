@@ -217,6 +217,11 @@ class DataStorage:
     def SetEntity(self, entity):
         self.text = entity.text
 
+    def DeleteEntity(self, schema):
+        removed = self.text is not None
+        self.text = None
+        return removed
+
 
 class StoreHost:
     """Simulate transaction/checkout boundaries, leaving validation and writes real."""

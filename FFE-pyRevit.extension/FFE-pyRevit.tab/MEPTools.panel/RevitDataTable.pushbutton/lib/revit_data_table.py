@@ -16,7 +16,7 @@ except NameError:
 
 GroupActions = ("saveSpaceGroup", "deleteSpaceGroup")
 
-PublishActions = ("publishCatalog", "publishReview", "publishParameters", "publishCommit")
+PublishActions = ("publishCatalog", "publishReview", "publishParameters", "publishCommit", "publishDisconnect")
 
 
 def IdText(elementId):
@@ -408,6 +408,11 @@ def ValidateRequest(message, documentKey, snapshot):
             if not isinstance(reviewId, StringTypes) or len(reviewId) != 36:
                 raise ValueError("Collect Spaces before syncing.")
             request["reviewId"] = str(uuid.UUID(reviewId))
+            if action == "publishCommit":
+                replaceModel = message.get("replaceModel", False)
+                if not isinstance(replaceModel, bool):
+                    raise ValueError("Invalid sync request.")
+                request["replaceModel"] = replaceModel
             if action == "publishParameters":
                 uniqueId = message.get("uniqueId")
                 if not isinstance(uniqueId, StringTypes) or not uniqueId or len(uniqueId) > 200:

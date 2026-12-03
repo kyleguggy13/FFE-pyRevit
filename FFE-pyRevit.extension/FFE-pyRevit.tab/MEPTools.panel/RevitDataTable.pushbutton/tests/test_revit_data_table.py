@@ -421,7 +421,14 @@ class RequestTests(unittest.TestCase):
         request = {'action': 'publishCommit', 'requestId': 'publish-2', 'documentKey': 'doc',
                    'reviewId': str(uuid.uuid4()), 'spaces': [{'lpd': 99}], 'projectId': str(uuid.uuid4())}
         result = core.ValidateRequest(request, 'doc', {})
-        self.assertEqual({'action': 'publishCommit', 'requestId': 'publish-2', 'reviewId': request['reviewId']}, result)
+        self.assertEqual({'action': 'publishCommit', 'requestId': 'publish-2', 'reviewId': request['reviewId'],
+                          'replaceModel': False}, result)
+        self.assertTrue(core.ValidateRequest(dict(request, replaceModel=True), 'doc', {})['replaceModel'])
+        for replaceModel in ('yes', 1, None):
+            with self.subTest(replaceModel=replaceModel), self.assertRaises(ValueError):
+                core.ValidateRequest(dict(request, replaceModel=replaceModel), 'doc', {})
+        disconnect = core.ValidateRequest({'action': 'publishDisconnect', 'requestId': 'publish-3', 'documentKey': 'doc'}, 'doc', {})
+        self.assertEqual({'action': 'publishDisconnect', 'requestId': 'publish-3'}, disconnect)
         for reviewId in ('other', None, [], ''):
             with self.subTest(reviewId=reviewId), self.assertRaises(ValueError):
                 core.ValidateRequest(dict(request, reviewId=reviewId), 'doc', {})
@@ -501,6 +508,8 @@ class HostSafetyTests(unittest.TestCase):
                          'catalog': [], 'issues': [], 'skippedCount': 0, 'unavailableCount': 0}
         self.api.update(CreateCloudClient=mock.Mock(), PrepareSync=mock.Mock(wraps=fixtures.cloud.PrepareSync),
                         PreviewSummary=fixtures.cloud.PreviewSummary,
+                        ReadModelIdentity=mock.Mock(return_value=fixtures.MODEL),
+                        CheckConnectedModel=fixtures.cloud.CheckConnectedModel,
                         SelectSyncRows=fixtures.cloud.SelectSyncRows,
                         SyncParameterSteps=mock.Mock(return_value=iter([
                             ('definitions', 1, 1, snapshot['rows'][0]),
@@ -509,6 +518,7 @@ class HostSafetyTests(unittest.TestCase):
         callbacks = self.collection_dispatcher()
 
         client = self.api['CreateCloudClient'].return_value
+        client.get_revit_model.return_value = {'ok': True, 'model': fixtures.OTHER_MODEL, 'sync': None}
         self.window.Document = NS(IsValidObject=True, Equals=lambda document: True)
         self.window.Application = NS(Application=NS(Username='Autodesk user'))
         self.window.CloudBusy = False
@@ -542,10 +552,14 @@ class HostSafetyTests(unittest.TestCase):
         self.assertFalse(self.window.CloudBusy)
         self.assertIsNone(self.window.PublishCollection)
         self.window.CloudStore.Ensure.assert_not_called()
-        self.assertEqual([], client.mock_calls)
+        # The preview only reads the connected model; nothing is pushed until the user confirms.
+        self.assertEqual([mock.call.get_revit_model({'projectId': fixtures.PROJECT})], client.mock_calls)
         self.assertEqual(fixtures.PROJECT, self.window.PublishReview['request']['projectId'])
+        self.assertEqual(fixtures.MODEL['modelId'], self.window.PublishReview['chunks'][0]['modelId'])
         response = self.window.Send.call_args.args[0]
         self.assertEqual('publishResult', response['type'])
+        self.assertTrue(response['data']['modelConflict'])
+        self.assertEqual(fixtures.OTHER_MODEL, response['data']['connectedModel'])
         summary = response['data']['spaces'][0]
         self.assertEqual(fixtures.SPACE, summary['uniqueId'])
         self.assertEqual(len(snapshot['rows'][0]['parameters']), summary['parameterCount'])
@@ -601,6 +615,8 @@ class HostSafetyTests(unittest.TestCase):
         self.window.PublishClient = mock.Mock()
         self.window.CloudStore = NS(Ensure=mock.Mock())
         self.window.StartCloudWork = mock.Mock()
+        self.window.SendContext = mock.Mock()
+        self.window.LinkedProjectId = None
         request = {'action': 'publishCommit', 'reviewId': review['reviewId']}
         self.window.DocumentRevision = 1
         with self.assertRaisesRegex(ValueError, 'Revit model changed'):
@@ -615,6 +631,91 @@ class HostSafetyTests(unittest.TestCase):
         self.window.PublishClient.push_revit_spaces.return_value = {'created': 1, 'updated': 0, 'unchanged': 0}
         self.window.StartCloudWork.call_args.args[1]()
         self.window.PublishClient.push_revit_spaces.assert_called_once_with(review['chunks'][0])
+        self.assertEqual(fixtures.PROJECT, self.window.LinkedProjectId)
+        self.window.SendContext.assert_called_once_with()
+
+    def test_replacing_another_connected_model_needs_the_users_choice(self):
+        import test_cloud_publish as fixtures
+        self.api['SyncReview'] = fixtures.cloud.SyncReview
+        self.window.CloudBusy = False
+        self.window.DocumentRevision = 0
+        review = fixtures.cloud.PrepareSync(fixtures.snapshot(), fixtures.PROJECT, model=fixtures.MODEL)
+        review.update(documentRevision=0, modelConflict=True, connectedModel=fixtures.OTHER_MODEL)
+        self.window.PublishReview = review
+        self.window.PublishClient = mock.Mock()
+        self.window.PublishClient.push_revit_spaces.return_value = {'created': 1, 'updated': 0, 'unchanged': 0}
+        self.window.CloudStore = NS(Ensure=mock.Mock())
+        self.window.StartCloudWork = mock.Mock()
+        self.window.SendContext = mock.Mock()
+        self.window.LinkedProjectId = fixtures.PROJECT
+        request = {'action': 'publishCommit', 'reviewId': review['reviewId'], 'replaceModel': False}
+        with self.assertRaisesRegex(ValueError, 'another Revit model'):
+            self.window.HandlePublishRequest(request)
+        self.window.CloudStore.Ensure.assert_not_called()
+        self.window.StartCloudWork.assert_not_called()
+        self.window.HandlePublishRequest(dict(request, replaceModel=True))
+        self.window.StartCloudWork.call_args.args[1]()
+        sent = self.window.PublishClient.push_revit_spaces.call_args.args[0]
+        self.assertTrue(sent['replaceModel'])
+        self.assertEqual(fixtures.MODEL['modelId'], sent['modelId'])
+
+    def disconnect_window(self, linked):
+        import test_cloud_publish as fixtures
+        client = mock.Mock()
+        client.disconnect_revit_model.return_value = {'ok': True, 'disconnected': True, 'model': None}
+        self.api.update(CreateCloudClient=mock.Mock(return_value=client), ReleaseModel=fixtures.cloud.ReleaseModel,
+                        ReadModelIdentity=mock.Mock(return_value=fixtures.MODEL))
+        self.window.Document = NS(IsValidObject=True, Equals=lambda document: True)
+        self.window.Application = NS(Application=NS(Username='Autodesk user'))
+        self.window.CloudBusy = False
+        self.window.PublishPlan = {'projects': [{'id': fixtures.PROJECT, 'name': 'Mechanical'}]}
+        self.window.PublishReview = {'reviewId': 'review'}
+        self.window.PublishClient = mock.Mock()
+        self.window.LinkedProjectId = linked
+        self.window.StartupLinkedProjectId = linked
+        self.window.FormaContext = None
+        self.window.CloudStore = NS(Read=mock.Mock(return_value=linked), Clear=mock.Mock(return_value=True))
+        self.window.StartCloudWork = mock.Mock()
+        self.window.Send = mock.Mock()
+        self.window.SendContext = mock.Mock()
+        return client
+
+    def test_disconnect_asks_first_then_clears_the_model_and_releases_the_project(self):
+        import test_cloud_publish as fixtures
+        client = self.disconnect_window(fixtures.PROJECT)
+        answers = []
+        self.api.update(MessageBox=NS(Show=lambda *args: answers.pop(0)), MessageBoxButton=NS(YesNo=4),
+                        MessageBoxImage=NS(Warning=48), MessageBoxResult=NS(Yes='Yes', No='No'))
+        message = {'action': 'publishDisconnect', 'documentKey': 'doc', 'requestId': 'publish-3'}
+        answers.append('No')
+        self.send(message)
+        self.assertEqual([], list(self.handler.Requests))
+        self.assertEqual({'canceled': True}, self.window.Send.call_args.args[0]['data'])
+        self.window.CloudStore.Clear.assert_not_called()
+        answers.append('Yes')
+        self.send(message)
+        self.assertEqual(['publishDisconnect'], [request['action'] for request in self.handler.Requests])
+        self.handler.Execute(NS(ActiveUIDocument=NS(Document=self.window.Document)))
+        self.window.CloudStore.Clear.assert_called_once_with()
+        self.assertFalse(self.window.WritingTables)
+        self.assertIsNone(self.window.LinkedProjectId)
+        self.assertIsNone(self.window.StartupLinkedProjectId)
+        self.assertIsNone(self.window.PublishReview)
+        self.window.SendContext.assert_called_once_with()
+        client.disconnect_revit_model.assert_not_called()
+        request, work = self.window.StartCloudWork.call_args.args
+        self.assertEqual({'projectId': fixtures.PROJECT, 'released': True}, work())
+        client.disconnect_revit_model.assert_called_once_with({'projectId': fixtures.PROJECT,
+                                                               'modelId': fixtures.MODEL['modelId']})
+
+    def test_disconnect_without_a_saved_project_changes_nothing(self):
+        self.disconnect_window(None)
+        with self.assertRaisesRegex(ValueError, 'not connected'):
+            self.window.ConfirmDisconnect()
+        with self.assertRaisesRegex(ValueError, 'not connected'):
+            self.window.HandlePublishRequest({'action': 'publishDisconnect', 'requestId': 'publish-3'})
+        self.window.CloudStore.Clear.assert_not_called()
+        self.window.StartCloudWork.assert_not_called()
 
     def test_cloud_worker_returns_on_dispatcher_and_ignores_closed_windows(self):
         # Run the worker body deterministically; its completion must still be marshalled.

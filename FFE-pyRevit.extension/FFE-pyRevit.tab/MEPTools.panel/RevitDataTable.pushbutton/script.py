@@ -6,7 +6,7 @@ Design: browser callbacks use snapshots only; all document reads and navigation
 run in API callbacks. Saved-table operations transact metadata; Space values stay read-only.
 """
 __title__ = "HVAC Data"
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 __min_revit_ver__ = 2025
 __persistentengine__ = True
 
@@ -45,7 +45,8 @@ from ffe_webview2 import load_webview2_types, format_webview2_error
 from revit_data_table import BuildSnapshot, SnapshotSteps, ValidateRequest, NavigateSpaces, PublishActions
 from saved_tables import RevitTableStore, CaptureLayout, ResolveLayout, TableMetadata, ValidateLayout
 from ffe_supabase import Client as CloudClient
-from cloud_publish import CloudProjectStore, LoadCatalog, PrepareSync, PreviewSummary, SelectSyncRows, SyncReview
+from cloud_publish import (CloudProjectStore, LoadCatalog, PrepareSync, PreviewSummary, SelectSyncRows, SyncReview,
+                           ReadModelIdentity, CheckConnectedModel, ReleaseModel)
 from forma_project import ReadFormaContext, CheckFormaProject, CreateFormaProject
 from space_groups import RevitSpaceGroupStore, GroupActions
 from revit_parameters import SyncParameterSteps
@@ -146,6 +147,8 @@ class DataTableWindow(Window):
         self.FormaProject = None
         self.StartupClient = startupClient
         self.StartupLinkedProjectId = linkedProjectId
+        # The project saved in this model, refreshed whenever it is read or written in an API context.
+        self.LinkedProjectId = linkedProjectId
         self.StartupAttempted = False
         self.PendingFormaResponse = None
         self.PublishPlan = None
@@ -264,6 +267,11 @@ class DataTableWindow(Window):
                 raise ValueError("Activate this table's model in Revit, then retry.")
             if len(self.Handler.Requests) >= 8:
                 raise ValueError("Revit is busy. Wait for the current request, then retry.")
+            # Confirm on the UI thread, before the request reaches Revit's API context.
+            if request["action"] == "publishDisconnect" and not self.ConfirmDisconnect():
+                self.Send({"type": "publishResult", "action": request["action"], "requestId": request["requestId"],
+                           "success": True, "data": {"canceled": True}})
+                return
             self.QueueRequest(request)
         except Exception as error:
             if isinstance(message, dict) and message.get("requestId"):
@@ -458,6 +466,7 @@ class DataTableWindow(Window):
             self.SetSnapshot(self.Snapshot)
             self.SendSnapshot()
             linkedId = self.CloudStore.Read()
+            self.SetLinkedProject(linkedId)
             preferred = (getattr(self, "FormaProject", None) or {}).get("projectId")
             client = CreateCloudClient(self.Application.Application)
             context = getattr(self, "FormaContext", None)
@@ -469,13 +478,22 @@ class DataTableWindow(Window):
                 raise ValueError("Collect Spaces before syncing.")
             if review["documentRevision"] != self.DocumentRevision:
                 raise ValueError("The Revit model changed. Collect Spaces again.")
+            # Replacing another model's connection is only ever the user's explicit choice in the preview.
+            if review.get("modelConflict") and not request.get("replaceModel"):
+                raise ValueError("This Loadwise project is connected to another Revit model. "
+                                 "Choose to replace it, or close and use Disconnect model.")
+            review["replaceModel"] = bool(review.get("modelConflict") and request.get("replaceModel"))
             self.WritingTables = True
             try:
                 self.CloudStore.Ensure(review["request"]["projectId"])
             finally:
                 self.WritingTables = False
+            self.SetLinkedProject(review["request"]["projectId"])
             client = self.PublishClient
             self.StartCloudWork(request, lambda: SyncReview(client, review))
+            return
+        if action == "publishDisconnect":
+            self.DisconnectProject(request)
             return
         plan = self.PublishPlan
         projectId = request["projectId"]
@@ -483,11 +501,74 @@ class DataTableWindow(Window):
             raise ValueError("Reload projects before collecting Spaces.")
         if plan.get("projectId") and plan["projectId"] != projectId:
             raise ValueError("Use this model's connected Loadwise project.")
+        # Read where the model lives now: a Save As since the window opened makes it a different model.
+        model = ReadModelIdentity(self.Document, DB)
+        if model is None:
+            raise ValueError("Save this model before syncing, so Loadwise can tell it apart from other models.")
         self.PublishReview = None
         self.PublishCollection = {"request": request, "steps": self.CollectPublishReview(request),
-                                  "revision": self.DocumentRevision, "stage": None}
+                                  "revision": self.DocumentRevision, "stage": None, "model": model}
         self.CloudBusy = True
         self.AdvancePublishCollection()
+
+    def SetLinkedProject(self, projectId):
+        """Remember the project saved in the model and tell the page whether Disconnect applies."""
+        if projectId != getattr(self, "LinkedProjectId", None):
+            self.LinkedProjectId = projectId
+            self.SendContext()
+
+    def ProjectLabel(self, projectId):
+        """Name a project for a prompt from data already loaded; never calls Loadwise."""
+        projects = (getattr(self, "PublishPlan", None) or {}).get("projects", [])
+        for project in projects:
+            if project["id"] == projectId:
+                return project["name"]
+        forma = getattr(self, "FormaProject", None) or {}
+        if forma.get("projectId") == projectId and forma.get("name"):
+            return forma["name"]
+        return projectId
+
+    def ConfirmDisconnect(self):
+        """Ask before removing the model's project connection (UI thread, outside the API context)."""
+        projectId = getattr(self, "LinkedProjectId", None)
+        if not projectId:
+            raise ValueError("This model is not connected to a Loadwise project.")
+        context = getattr(self, "FormaContext", None) or {}
+        afterwards = (u"This cloud model will still sync to the Loadwise project matched to its Autodesk Forma project."
+                      if context.get("available") else
+                      u"The next sync lets you choose a project for this model.")
+        text = (u'Disconnect this model from Loadwise project "{0}"?\n\n'
+                u"Spaces already synced stay in Loadwise. If this model is the project's connected Revit model, "
+                u"Loadwise releases it so another model can connect.\n\n{1}\n\n"
+                u"In a workshared model, Synchronize with Central so others get the change.").format(
+            self.ProjectLabel(projectId), afterwards)
+        return MessageBox.Show(self, text, "Disconnect model", MessageBoxButton.YesNo, MessageBoxImage.Warning,
+                               MessageBoxResult.No) == MessageBoxResult.Yes
+
+    def DisconnectProject(self, request):
+        """Clear the model's saved connection in Revit, then release the project in Loadwise off-thread."""
+        self.PublishPlan = None
+        self.PublishReview = None
+        self.PublishClient = None
+        projectId = self.CloudStore.Read()
+        if projectId is None:
+            self.SetLinkedProject(None)
+            raise ValueError("This model is not connected to a Loadwise project.")
+        try:
+            model = ReadModelIdentity(self.Document, DB)
+        except Exception as error:
+            # Best effort: without an ID Loadwise is not asked to release anything, and the report says so.
+            Logger.warning("Could not read the model ID while disconnecting: {0}".format(error))
+            model = None
+        self.WritingTables = True
+        try:
+            self.CloudStore.Clear()
+        finally:
+            self.WritingTables = False
+        self.StartupLinkedProjectId = None
+        self.SetLinkedProject(None)
+        client = CreateCloudClient(self.Application.Application)
+        self.StartCloudWork(request, lambda: ReleaseModel(client, projectId, model))
 
     def CollectPublishReview(self, request):
         """Run the model scans in resumable API steps and return plain data."""
@@ -528,11 +609,14 @@ class DataTableWindow(Window):
         request = collection["request"]
         revision = collection["revision"]
         snapshot = data["snapshot"]
+        model = collection["model"]
         client = CreateCloudClient(self.Application.Application)
         self.Send({"type": "publishProgress", "requestId": request["requestId"], "stage": "preview"})
 
         def prepare():
-            review = PrepareSync(snapshot, request["projectId"], request.get("groupIds"), data["parameters"])
+            review = PrepareSync(snapshot, request["projectId"], request.get("groupIds"), data["parameters"], model)
+            # Read-only lookup, so a conflict is shown in the preview before anything is written.
+            CheckConnectedModel(client, review)
             return review, PreviewSummary(review)
 
         def complete(response):
@@ -662,7 +746,8 @@ class DataTableWindow(Window):
     def SendContext(self):
         """Expose lifecycle flags without reading model data in the browser."""
         self.Send({"type": "context", "active": self.DocumentActive, "outdated": self.Outdated,
-                   "repositoryBusy": getattr(self, "CloudBusy", False)})
+                   "repositoryBusy": getattr(self, "CloudBusy", False),
+                   "connectedProjectId": getattr(self, "LinkedProjectId", None)})
 
     def SendResult(self, kind, message):
         """Complete a request with a concise operation report."""
@@ -775,11 +860,18 @@ def Main():
     try:
         snapshot = BuildSnapshot(document, str(uuid.uuid4()), DB)
         formaContext = ReadFormaContext(document, DB)
-        startupClient, linkedProjectId = None, None
+        startupClient, linkedProjectId, linkError = None, None, None
+        # Every model's saved connection is read here, so Disconnect model is offered before any sync.
+        try:
+            linkedProjectId = CloudProjectStore(document, DB).Read()
+        except Exception as error:
+            linkError = error
+            Logger.warning("Could not read the saved Loadwise project connection: {0}".format(error))
         if formaContext and formaContext.get("available"):
             try:
+                if linkError is not None:
+                    raise linkError
                 startupClient = CreateCloudClient(uiApplication.Application)
-                linkedProjectId = CloudProjectStore(document, DB).Read()
             except Exception as error:
                 Logger.warning("Could not initialize Forma project connection: {0}".format(error))
                 formaContext = {"available": False, "reason": "Could not read the saved project connection. Local Space browsing is available. " + str(error)}

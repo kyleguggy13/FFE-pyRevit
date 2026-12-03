@@ -89,6 +89,10 @@
         <div id="publish-groups" class="space-check-list" aria-label="Groups to sync"></div>
       </fieldset>
       <section id="publish-review" aria-label="Space changes" hidden>
+        <div id="publish-model" hidden>
+          <p id="publish-model-text"></p>
+          <label class="space-check" id="publish-replace-choice"><input id="publish-replace-model" type="checkbox">Replace the connected model with this model</label>
+        </div>
         <p id="publish-summary" aria-live="polite"></p>
         <p id="publish-units">Preview area is in ft² and height is in ft. Uploaded parameter values use Revit project display units. Expand Parameters to inspect them. Unset and unreadable values are identified; load calculation inputs remain managed in Loadwise.</p>
         <div class="publish-changes">
@@ -105,6 +109,7 @@
         <p id="publish-warnings"></p>
       </section>
       <div class="dialog-actions">
+        <button id="publish-disconnect" type="button" hidden title="Clear this model's saved Loadwise project, for example in a copy made for another job">Disconnect model…</button>
         <button id="publish-reload" type="button">Reload projects</button>
         <button id="publish-cancel" type="button">Close</button>
         <button id="publish-confirm" type="submit" class="primary" disabled>Collect Spaces</button>

@@ -41,6 +41,9 @@ main { min-height: 0; flex: 1; display: flex; flex-direction: column; padding: 1
 .publish-changes th { position: sticky; top: 0; background: #eef3f7; text-align: left; }
 .publish-changes td, .publish-changes th { padding: 6px 8px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; vertical-align: top; }
 #publish-warnings { white-space: pre-line; color: #765411; }
+#publish-model { margin: 12px 0; padding: 10px 12px; border: 1px solid #d9b45a; border-radius: 5px; background: #fff8e6; }
+#publish-model p { margin: 0 0 6px; color: #5c420c; }
+#publish-disconnect { margin-right: auto; }
 #publish-group-scope { border: 1px solid var(--border); border-radius: 5px; margin: 12px 0; }
 #publish-group-scope p { margin: 8px 0; }
 .space-check { display: flex; flex-direction: row; align-items: flex-start; gap: 8px; min-width: 0; padding: 6px 2px; font-size: 13px; font-weight: 400; color: var(--ink); overflow-wrap: anywhere; }

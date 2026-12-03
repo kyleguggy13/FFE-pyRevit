@@ -3,7 +3,7 @@
   "use strict";
   const model = window.RevitTableModel;
   const byId = id => document.getElementById(id);
-  const state = { snapshot: null, filters: null, active: true, outdated: false,
+  const state = { snapshot: null, filters: null, active: true, outdated: false, connectedProjectId: null,
     busy: false, loading: false, table: null, focusId: null,
     draftParameterIds: new Set(), columnMetadata: new Map(), columnColors: new Map(), groupFields: [], headerGroups: [] };
   const bridge = window.chrome?.webview;
@@ -629,6 +629,7 @@
       cloudPublish = new window.CloudPublishControls({ bridge, status,
         getSnapshot: () => state.snapshot, isLoading: () => state.loading,
         isActive: () => state.active, isBusy: () => state.busy || state.repositoryBusy,
+        getConnection: () => state.connectedProjectId,
         setBusy: value => { state.busy = value; updateControls(); },
       });
       byId("refresh").addEventListener("click", () => request("refresh"));
@@ -696,6 +697,7 @@
             state.active = message.active;
             state.outdated = message.outdated;
             state.repositoryBusy = Boolean(message.repositoryBusy);
+            state.connectedProjectId = message.connectedProjectId || null;
             updateControls();
           } else if (message.type === "result") {
             state.busy = false;

@@ -24,7 +24,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(body['schemaVersion'], 3)
         self.assertEqual(body['actor'], {'name': 'Tester'})
         self.assertNotIn('actor', payload)
-        self.assertEqual(len(OPERATIONS), 26)
+        self.assertEqual(len(OPERATIONS), 28)
 
     def test_push_preserves_unicode_parameter_names_units_and_values(self):
         bodies = []

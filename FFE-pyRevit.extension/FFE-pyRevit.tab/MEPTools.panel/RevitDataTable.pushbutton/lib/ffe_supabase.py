@@ -16,7 +16,8 @@ OPERATIONS = ('list_projects', 'get_project', 'create_project', 'update_project'
               'delete_air_system', 'find_forma_project', 'ensure_forma_project', 'list_space_types', 'list_rooms',
               'save_room', 'delete_room', 'sync_revit_spaces', 'import_hap', 'list_hap_imports', 'get_hap_import',
               'delete_hap_import', 'import_excel', 'list_excel_imports', 'get_excel_import', 'delete_excel_import',
-              'push_revit_spaces', 'list_revit_spaces', 'list_revit_parameters', 'list_space_links', 'save_space_link')
+              'push_revit_spaces', 'list_revit_spaces', 'list_revit_parameters', 'list_space_links', 'save_space_link',
+              'get_revit_model', 'disconnect_revit_model')
 try:
     STRING_TYPES = (basestring,)
 except NameError:

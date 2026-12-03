@@ -436,6 +436,62 @@ async function main() {
     assert.ok(syncStatus.includes('1 created, 2 updated, 48 unchanged'));
     assert.ok(syncStatus.includes('102 parameter value(s)') && syncStatus.includes('1 Space(s) skipped'));
     assert.equal(await evaluate('document.getElementById("table-dirty").textContent'), '');
+    // A project connected to another Revit model: replacing it is the user's choice, and Disconnect clears the model's project.
+    assert.equal(await evaluate('document.getElementById("publish-disconnect").hidden'), true, 'no saved project, nothing to disconnect');
+    await deliver({type:'context',active:true,outdated:false,repositoryBusy:false,connectedProjectId:publishProject});
+    await evaluate('document.getElementById("publish").click()');
+    await waitFor('window.__requests.at(-1).action === "publishCatalog"');
+    publishRequest = await evaluate('window.__requests.at(-1)');
+    await deliver({type:'publishResult',action:'publishCatalog',requestId:publishRequest.requestId,success:true,data:existingPublishCatalog});
+    await waitFor('!document.getElementById("publish-confirm").disabled');
+    assert.equal(await evaluate('document.getElementById("publish-disconnect").hidden'), false);
+    await evaluate('document.getElementById("publish-confirm").click()');
+    await waitFor('window.__requests.at(-1).action === "publishReview"');
+    publishRequest = await evaluate('window.__requests.at(-1)');
+    const conflictReview = {...review, reviewId:'00000000-0000-4000-8000-00000000000a', warnings:[], skippedCount:0,
+      spaces:review.spaces.slice(0, 2), model:{modelId:'m-1',modelName:'Clinic_MEP <copy>'}, modelConflict:true, unrecordedSpaceCount:0,
+      connectedModel:{modelId:'m-0',modelName:'Clinic_MEP <img>',connectedBy:'Another user',connectedAt:'2026-11-30T15:04:05Z'}};
+    await deliver({type:'publishResult',action:'publishReview',requestId:publishRequest.requestId,success:true,data:conflictReview});
+    await waitFor('!document.getElementById("publish-review").hidden');
+    const modelNote = await evaluate('document.getElementById("publish-model-text").textContent');
+    assert.ok(modelNote.includes('Clinic_MEP <img>, connected by Another user on 2026-11-30') && modelNote.includes('This model is Clinic_MEP <copy>'), modelNote);
+    assert.equal(await evaluate('document.querySelectorAll("#publish-model img").length'), 0, 'model names stay literal');
+    assert.equal(await evaluate('document.getElementById("publish-confirm").disabled'), true, 'replacing needs the checkbox');
+    fs.writeFileSync(path.join(profile, 'sync-model-conflict.png'), Buffer.from((await command('Page.captureScreenshot', {format:'png'})).data, 'base64'));
+    assert.equal(await evaluate('document.getElementById("publish-disconnect").disabled'), true, 'no disconnect during a review');
+    await evaluate('document.getElementById("publish-replace-model").click()');
+    assert.equal(await evaluate('document.getElementById("publish-confirm").disabled'), false);
+    await evaluate('document.getElementById("publish-confirm").click()');
+    await waitFor('window.__requests.at(-1).action === "publishCommit"');
+    publishRequest = await evaluate('window.__requests.at(-1)');
+    assert.equal(publishRequest.replaceModel, true);
+    await deliver({type:'publishResult',action:'publishCommit',requestId:publishRequest.requestId,success:true,
+      data:{created:2,updated:0,unchanged:0,chunks:1,parameterCount:4,newlyMissing:[],complete:false}});
+    await waitFor('!document.getElementById("publish-dialog").open');
+    // Loading projects can fail because of the saved project (a copied cloud model); Disconnect is still offered.
+    await evaluate('document.getElementById("publish").click()');
+    await waitFor('window.__requests.at(-1).action === "publishCatalog"');
+    publishRequest = await evaluate('window.__requests.at(-1)');
+    await deliver({type:'publishResult',action:'publishCatalog',requestId:publishRequest.requestId,success:false,
+      message:'This model is connected to a different Loadwise project than Autodesk Forma.'});
+    await waitFor('!document.getElementById("publish-disconnect").disabled');
+    await evaluate('document.getElementById("publish-disconnect").click()');
+    await waitFor('window.__requests.at(-1).action === "publishDisconnect"');
+    publishRequest = await evaluate('window.__requests.at(-1)');
+    await deliver({type:'publishResult',action:'publishDisconnect',requestId:publishRequest.requestId,success:true,data:{canceled:true}});
+    await waitFor('document.getElementById("status").textContent.includes("Disconnect canceled")');
+    await evaluate('document.getElementById("publish-disconnect").click()');
+    await waitFor('window.__requests.at(-1).requestId !== ' + JSON.stringify(publishRequest.requestId));
+    publishRequest = await evaluate('window.__requests.at(-1)');
+    assert.equal(publishRequest.action, 'publishDisconnect');
+    await deliver({type:'context',active:true,outdated:false,repositoryBusy:false,connectedProjectId:null});
+    await deliver({type:'publishResult',action:'publishDisconnect',requestId:publishRequest.requestId,success:true,data:{projectId:publishProject,released:true}});
+    await waitFor('document.getElementById("publish-destination").textContent.includes("Loadwise released the project")');
+    assert.equal(await evaluate('document.getElementById("publish-disconnect").hidden'), true);
+    assert.equal(await evaluate('document.getElementById("publish-project").options.length'), 0);
+    assert.equal(await evaluate('document.getElementById("publish-reload").disabled'), false);
+    await evaluate('document.getElementById("publish-cancel").click()');
+    await waitFor('!document.getElementById("publish-dialog").open');
     await evaluate('document.getElementById("space-groups").click()');
     await evaluate('document.getElementById("space-group-choice").value=' + JSON.stringify(officeGroup.id) + '; document.getElementById("space-group-choice").dispatchEvent(new Event("change")); document.getElementById("space-group-delete").click(); document.getElementById("space-group-delete").click()');
     await waitFor('window.__requests.at(-1).action === "deleteSpaceGroup"');

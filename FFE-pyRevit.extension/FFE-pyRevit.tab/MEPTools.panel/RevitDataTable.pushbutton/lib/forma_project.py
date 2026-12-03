@@ -91,7 +91,7 @@ def CheckFormaProject(client, context, linked_project_id=None):
         linked_project = client.get_project({'projectId': str(uuid.UUID(linked_project_id))})['project']
     if found and linked_project and found['projectId'] != linked_project['projectId']:
         raise ValueError('This Revit model is linked to a different Loadwise project than its Autodesk Forma project. '
-                         'No project link was changed. Review the existing connection before syncing.')
+                         'No project link was changed. If this model was copied from another job, use Disconnect model in Sync Spaces.')
     return {'project': found, 'existingProject': None if found else linked_project, 'forma': dict(context)}
 
 

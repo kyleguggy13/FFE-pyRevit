@@ -1,16 +1,67 @@
 # -*- coding: utf-8 -*-
 """Purpose: sync full Revit Space parameter snapshots with Loadwise API v3.
-Behaviors: local preview, explicit sync, repeat-safe requests and project binding.
-Revit API: 2025/2026; storage runs only in an ExternalEvent API context.
+Behaviors: local preview, explicit sync, repeat-safe requests, project binding,
+the connected-model check and disconnecting a model from its project.
+Revit API: 2025/2026; storage and ReadModelIdentity run only in an ExternalEvent API context.
 Design: HTTP accepts plain dictionaries on a worker; preview never writes cloud
 or model data. The retired v2 model UUID is never treated as a project UUID.
+A Loadwise project takes Spaces from one model at a time, because a complete sync
+marks every Space the other model sent as missing. The model ID comes from where the
+model lives (cloud GUID, central path or file path), so a copy saved elsewhere is a
+different model even though it carries the original's saved project connection.
 """
+import hashlib
+import ntpath
 import uuid
 
 from revit_spaces import ChunkSpaces, SpacesSnapshot, _catalog
 from saved_tables import RevitTableStore
 
 CLOUD_PROJECT_SCHEMA_GUID = "711c7777-907c-4c60-9ea7-35e7567465de"
+# Fixed namespace: the same model path gives the same model ID on every workstation.
+MODEL_PATH_NAMESPACE = uuid.UUID("5f0c2a8e-3b7d-4c41-9a2e-6d1f0b8c7e45")
+
+
+# region Model identity
+def ModelIdFromPath(path):
+    """Build a stable name-based UUID from a model path; case and slash style are ignored (Windows paths)."""
+    key = u"{0}".format(path).strip().replace(u"/", u"\\").lower()
+    digest = hashlib.sha1(MODEL_PATH_NAMESPACE.bytes + key.encode("utf-8")).digest()
+    return str(uuid.UUID(bytes=digest[:16], version=5))
+
+
+def ReadModelIdentity(document, db):
+    """Return {modelId, modelName, source} for the open model, or None when it has never been saved.
+
+    Cloud models use the cloud model GUID. Workshared models use the central model path, which
+    every user's local copy shares. Other models use their file path. Save As therefore makes a
+    new model ID, and moving a file to another folder does too (the user can then replace it).
+    """
+    title = u"{0}".format(document.Title or u"").strip()
+    try:
+        inCloud = bool(document.IsModelInCloud)
+    except AttributeError:
+        inCloud = False
+    if inCloud:
+        try:
+            modelId = str(uuid.UUID(str(document.GetCloudModelPath().GetModelGUID())))
+        except Exception:
+            raise ValueError("Revit could not read this cloud model's ID. Check the cloud connection, then collect Spaces again.")
+        return {"modelId": modelId, "modelName": title[:200], "source": "cloud"}
+    path, source = None, "file"
+    if document.IsWorkshared:
+        central = document.GetWorksharingCentralModelPath()
+        if central is not None:
+            path = db.ModelPathUtils.ConvertModelPathToUserVisiblePath(central)
+            source = "central"
+    if not path:
+        path, source = document.PathName, "file"
+    if not path:
+        return None
+    # The file name, not Title: a local copy's Title carries the user name, and Title may include ".rvt".
+    name = ntpath.splitext(ntpath.basename(path.rstrip(u"\\/")))[0] or title
+    return {"modelId": ModelIdFromPath(path), "modelName": name[:200], "source": source}
+# endregion
 
 
 def LoadCatalog(client, linkedProjectId=None, preferredProjectId=None, formaContext=None):
@@ -26,7 +77,8 @@ def LoadCatalog(client, linkedProjectId=None, preferredProjectId=None, formaCont
             raise ValueError("The Autodesk Forma project connection changed. Reopen HVAC Data.")
         preferredProjectId = actualId
     if linkedProjectId and preferredProjectId and linkedProjectId != preferredProjectId:
-        raise ValueError("This model is connected to a different Loadwise project than Autodesk Forma.")
+        raise ValueError("This model is connected to a different Loadwise project than Autodesk Forma. "
+                         "If it was copied from another job, use Disconnect model, then reopen HVAC Data.")
     projects = [{"id": item["projectId"], "name": item["name"]}
                 for item in client.list_projects()["items"]]
     projectId = preferredProjectId or linkedProjectId
@@ -65,8 +117,11 @@ def SelectSyncRows(snapshot, groupIds=None):
     return rows, scope, warnings
 
 
-def PrepareSync(snapshot, projectId, groupIds=None, parameterData=None):
-    """Freeze a full-parameter preview and deterministic requests for safe retries."""
+def PrepareSync(snapshot, projectId, groupIds=None, parameterData=None, model=None):
+    """Freeze a full-parameter preview and deterministic requests for safe retries.
+
+    model is ReadModelIdentity's result; every chunk carries it so Loadwise can refuse another model.
+    """
     rows, scope, warnings = SelectSyncRows(snapshot, groupIds)
     data = parameterData or {"spaces": {row["uniqueId"]: row.get("parameters", {}) for row in rows},
                              "catalog": snapshot.get("syncParameterCatalog", []), "issues": [],
@@ -95,9 +150,13 @@ def PrepareSync(snapshot, projectId, groupIds=None, parameterData=None):
                  "final": bool(complete and index == len(groups) - 1)}
         if index == 0:
             chunk["parameters"] = catalog
+        if model is not None:
+            chunk["modelId"] = model["modelId"]
+            chunk["modelName"] = model["modelName"]
         chunks.append(chunk)
     return {"reviewId": str(uuid.uuid4()), "request": {"projectId": projectId, "spaces": spaces},
-            "chunks": chunks, "nextChunk": 0,
+            "chunks": chunks, "nextChunk": 0, "model": model, "connectedModel": None,
+            "modelConflict": False, "unrecordedSpaceCount": 0, "replaceModel": False,
             "totals": {"created": 0, "updated": 0, "unchanged": 0, "newlyMissing": []},
             "parameterCount": sum(len(space["parameters"]) for space in spaces),
             "dimensions": {row["uniqueId"]: {"area": row.get("areaValue"), "ceilingHeight": row.get("heightValue")} for row in enriched},
@@ -113,21 +172,67 @@ def PreviewSummary(review):
         row.update(review["dimensions"][space["uniqueId"]])
         row["parameterCount"] = len(space["parameters"])
         spaces.append(row)
-    return dict(spaces=spaces, **{key: review[key] for key in (
-        "reviewId", "scope", "skippedCount", "warnings", "parameterCount", "unavailableParameterCount")})
+    return dict(spaces=spaces, **{key: review.get(key) for key in (
+        "reviewId", "scope", "skippedCount", "warnings", "parameterCount", "unavailableParameterCount",
+        "model", "connectedModel", "modelConflict", "unrecordedSpaceCount")})
+
+
+def CheckConnectedModel(client, review):
+    """Before anything is sent, compare the project's connected model with this one (off-thread).
+
+    A Loadwise database without the connected-model migration has no get_revit_model RPC
+    (PGRST202); the sync then proceeds as before and the server ignores the model fields.
+    """
+    try:
+        result = client.get_revit_model({"projectId": review["request"]["projectId"]})
+    except Exception as error:
+        if getattr(error, "code", None) == "PGRST202":
+            return review
+        raise
+    connected = result.get("model")
+    model = review.get("model")
+    review["connectedModel"] = connected
+    review["modelConflict"] = bool(connected and model and connected["modelId"] != model["modelId"])
+    # Spaces synced before Loadwise recorded models: this model connects without a prompt, so say so.
+    review["unrecordedSpaceCount"] = 0 if connected else int((result.get("sync") or {}).get("spaceCount") or 0)
+    return review
 
 
 def SyncReview(client, review):
     """Resume frozen chunks after an uncertain response without changing their sync ID."""
     while review["nextChunk"] < len(review["chunks"]):
         chunk = review["chunks"][review["nextChunk"]]
-        result = client.push_revit_spaces(chunk)
+        if review.get("replaceModel"):
+            chunk = dict(chunk, replaceModel=True)
+        try:
+            result = client.push_revit_spaces(chunk)
+        except Exception as error:
+            # Loadwise reports these as the bare error code (22023 with the code as the message).
+            if str(error) == "MODEL_MISMATCH":
+                raise ValueError("Another Revit model was connected to this Loadwise project after you collected Spaces. "
+                                 "Collect Spaces again to review the change.")
+            if str(error) == "MODEL_ID_REQUIRED":
+                raise ValueError("Loadwise needs this model's ID. Save the model, then collect Spaces again.")
+            raise
+        # Replace once: later chunks come from the model that is now connected.
+        review["replaceModel"] = False
         for key in ("created", "updated", "unchanged"):
             review["totals"][key] += result[key]
         review["totals"]["newlyMissing"] = result.get("newlyMissing", [])
         review["nextChunk"] += 1
     return dict(review["totals"], chunks=len(review["chunks"]), parameterCount=review["parameterCount"],
                 complete=review["complete"])
+
+
+def ReleaseModel(client, projectId, model):
+    """After the model's own connection is cleared, release the project in Loadwise (off-thread).
+
+    Loadwise releases it only when this model is the connected one, so a copy never releases the original.
+    """
+    if model is None:
+        return {"projectId": projectId, "released": False}
+    result = client.disconnect_revit_model({"projectId": projectId, "modelId": model["modelId"]})
+    return {"projectId": projectId, "released": bool(result.get("disconnected"))}
 
 
 class CloudProjectStore(RevitTableStore):
@@ -183,6 +288,33 @@ class CloudProjectStore(RevitTableStore):
             self.Document.ProjectInformation.SetEntity(entity)
             if transaction.Commit() != self.DB.TransactionStatus.Committed:
                 raise ValueError("Revit did not commit the Loadwise project connection.")
+        except Exception:
+            if transaction.GetStatus() == self.DB.TransactionStatus.Started:
+                transaction.RollBack()
+            raise
+        finally:
+            transaction.Dispose()
+        return True
+
+    def Clear(self):
+        """Remove this model's saved project connection; False when there was none to remove.
+
+        Clearing is how a copied model (which carries the original's connection) is pointed at its
+        own project. Spaces already in Loadwise are not touched here.
+        """
+        if self.Read() is None:
+            return False
+        try:
+            self.CheckEditable(self.Document.ProjectInformation)
+        except ValueError as error:
+            raise ValueError(str(error).replace("saved table", "Loadwise project connection"))
+        transaction = self.DB.Transaction(self.Document, "Disconnect HVAC Data from Loadwise project")
+        try:
+            if transaction.Start() != self.DB.TransactionStatus.Started:
+                raise ValueError("Revit could not start the Loadwise project disconnection transaction.")
+            self.Document.ProjectInformation.DeleteEntity(self.GetSchema())
+            if transaction.Commit() != self.DB.TransactionStatus.Committed:
+                raise ValueError("Revit did not commit the Loadwise project disconnection.")
         except Exception:
             if transaction.GetStatus() == self.DB.TransactionStatus.Started:
                 transaction.RollBack()
