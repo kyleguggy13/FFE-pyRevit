@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import time
 import unittest
 import uuid
 
@@ -9,17 +10,23 @@ from ffe_supabase import Client, RpcError, OPERATIONS, _request
 from revit_spaces import SpacesPayload, SyncSpaces, SpacesSnapshot, PushSpaces
 
 
+def session(expires_at=None, access_token='user-token', refresh_token='refresh-token'):
+    return {'access_token': access_token, 'refresh_token': refresh_token,
+            'expires_at': expires_at if expires_at is not None else int(time.time()) + 3600,
+            'email': 'tester@ffeinc.us'}
+
+
 class ClientTests(unittest.TestCase):
     def test_v3_envelope_and_attribution(self):
         calls = []
         def transport(url, headers, body):
             calls.append((url, headers, json.loads(body)))
             return 200, json.dumps({'ok': True})
-        client = Client(actor_name='  Tester ', transport=transport)
+        client = Client(actor_name='  Tester ', transport=transport, session=session())
         payload = {'projectId': str(uuid.uuid4()), 'name': 'Project'}
         client.create_project(payload)
         self.assertTrue(calls[0][0].endswith('/rest/v1/rpc/ffe_v3_create_project'))
-        self.assertNotIn('Authorization', calls[0][1])
+        self.assertEqual(calls[0][1]['Authorization'], 'Bearer user-token')
         body = calls[0][2]['p_request']
         self.assertEqual(body['schemaVersion'], 3)
         self.assertEqual(body['actor'], {'name': 'Tester'})
@@ -36,28 +43,110 @@ class ClientTests(unittest.TestCase):
         name = 'Area (ft\u00b2)'
         request = {'spaces': [{'uniqueId': 'space', 'parameters': {name: {'v': 12.5, 's': '12.5 ft\u00b2'}}}],
                    'parameters': [{'name': name, 'unit': 'ft\u00b2'}]}
-        Client(transport=transport).push_revit_spaces(request)
+        Client(transport=transport, session=session()).push_revit_spaces(request)
         self.assertIn(b'ft\xc2\xb2', bodies[0])
         self.assertEqual(json.loads(bodies[0])['p_request'], dict(request, schemaVersion=3))
 
     def test_reads_without_actor_and_invalid_configuration(self):
         seen = []
-        client = Client(transport=lambda url, headers, body: (seen.append(json.loads(body)) or (200, '{"ok":true,"items":[]}')))
+        client = Client(session=session(), transport=lambda url, headers, body: (
+            seen.append(json.loads(body)) or (200, '{"ok":true,"items":[]}')))
         self.assertEqual(client.list_projects()['items'], [])
         self.assertNotIn('actor', seen[0]['p_request'])
         with self.assertRaises(ValueError): client.call('commit_draft', {})
         with self.assertRaises(ValueError): Client(url='http://example.com')
         with self.assertRaises(ValueError): Client(publishable_key='sb_secret_bad')
         with self.assertRaises(ValueError): Client(actor_name='x' * 201)
-        odd = Client(transport=lambda url, headers, body: (200, '{"items":[]}'))
+        odd = Client(session=session(), transport=lambda url, headers, body: (200, '{"items":[]}'))
         with self.assertRaises(RpcError): odd.list_projects()
 
     def test_conflict_error_keeps_postgres_details(self):
-        client = Client(transport=lambda url, headers, body: (400, '{"message":"Room changed","code":"40001","details":"reload"}'))
+        client = Client(session=session(), transport=lambda url, headers, body: (
+            400, '{"message":"Room changed","code":"40001","details":"reload"}'))
         with self.assertRaises(RpcError) as error: client.save_room({'room': {}})
         self.assertEqual(error.exception.code, '40001')
         self.assertEqual(error.exception.status, 400)
         self.assertEqual(error.exception.details, 'reload')
+
+    def test_first_sign_in_and_restored_session_use_the_company_token(self):
+        calls = []
+        saved = []
+
+        def transport(url, headers, body):
+            calls.append((url, headers, json.loads(body)))
+            if '/auth/' in url:
+                return 200, json.dumps(dict(session(), user={'email': 'tester@ffeinc.us'}))
+            return 200, '{"ok":true}'
+
+        client = Client(transport=transport, on_session=saved.append)
+        with self.assertRaises(RpcError) as missing:
+            client.push_revit_spaces({})
+        self.assertEqual(missing.exception.code, 'SIGN_IN_REQUIRED')
+        with self.assertRaises(ValueError):
+            client.sign_in('tester@example.com', 'password')
+        self.assertEqual(calls, [])
+
+        client.sign_in(' Tester@FFEINC.US ', 'p\u00e4ssword')
+        self.assertTrue(calls[0][0].endswith('/auth/v1/token?grant_type=password'))
+        self.assertEqual(calls[0][2], {'email': 'tester@ffeinc.us', 'password': 'p\u00e4ssword'})
+        self.assertEqual(saved, [session(expires_at=saved[0]['expires_at'])])
+        Client(transport=transport, session=saved[0]).push_revit_spaces({})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][1]['Authorization'], 'Bearer user-token')
+
+    def test_expired_token_refreshes_before_push_and_saves_rotated_session(self):
+        calls = []
+        saved = []
+
+        def transport(url, headers, body):
+            calls.append((url, headers, json.loads(body)))
+            if '/auth/' in url:
+                return 200, json.dumps(session(access_token='new-token', refresh_token='new-refresh'))
+            return 200, '{"ok":true}'
+
+        client = Client(transport=transport, session=session(expires_at=0), on_session=saved.append)
+        client.push_revit_spaces({'projectId': 'test-project'})
+        self.assertTrue(calls[0][0].endswith('/auth/v1/token?grant_type=refresh_token'))
+        self.assertEqual(calls[0][2], {'refresh_token': 'refresh-token'})
+        self.assertEqual(calls[1][1]['Authorization'], 'Bearer new-token')
+        self.assertEqual(saved[0]['refresh_token'], 'new-refresh')
+        self.assertEqual(saved[0]['email'], 'tester@ffeinc.us')
+
+    def test_rejected_token_refreshes_once_and_replays_the_same_push(self):
+        calls = []
+
+        def transport(url, headers, body):
+            calls.append((url, headers, body))
+            if '/auth/' in url:
+                return 200, json.dumps(dict(session(access_token='rotated'), user={'email': 'tester@ffeinc.us'}))
+            if headers['Authorization'] == 'Bearer user-token':
+                return 401, '{"message":"JWT expired"}'
+            return 200, '{"ok":true}'
+
+        Client(transport=transport, session=session()).push_revit_spaces({'syncId': 'same-sync'})
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][::2], calls[2][::2])
+        self.assertEqual(calls[2][1]['Authorization'], 'Bearer rotated')
+
+    def test_revoked_refresh_clears_session_and_rate_limit_preserves_it(self):
+        for status, auth_code, code, saved_sessions in (
+                (400, 'refresh_token_not_found', 'SIGN_IN_REQUIRED', [None]),
+                (429, 'over_request_rate_limit', 'over_request_rate_limit', [])):
+            with self.subTest(status=status):
+                calls = []
+                saved = []
+
+                def transport(url, headers, body):
+                    calls.append(url)
+                    return status, json.dumps({'error_code': auth_code})
+
+                client = Client(transport=transport, session=session(expires_at=0), on_session=saved.append)
+                with self.assertRaises(RpcError) as error:
+                    client.push_revit_spaces({})
+                self.assertEqual(error.exception.code, code)
+                self.assertEqual(saved, saved_sessions)
+                self.assertEqual(len(calls), 1)
+                self.assertIn('grant_type=refresh_token', calls[0])
 
     def test_actual_cpython_http_transport_does_not_follow_redirects(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer

@@ -13,6 +13,7 @@ import uuid
 from unittest import mock
 
 import test_saved_tables as fixtures
+from test_loadwise_client import session
 
 LIBRARY = pathlib.Path(__file__).resolve().parents[1] / 'lib'
 sys.path.insert(0, str(LIBRARY))
@@ -142,7 +143,7 @@ class PublishTests(unittest.TestCase):
             if len(calls) == 2: raise OSError('Connection closed')
             return 200, json.dumps({'ok': True, 'created': len(request['spaces']), 'updated': 0,
                                     'unchanged': 0, 'newlyMissing': [HEAD] if request['final'] else []})
-        client = rpc.Client(actor_name='Autodesk user', transport=transport)
+        client = rpc.Client(transport=transport, session=session())
         with self.assertRaises(rpc.RpcError) as raised: cloud.SyncReview(client, review)
         self.assertEqual("NETWORK_ERROR", raised.exception.code)
         result = cloud.SyncReview(client, review)
@@ -151,8 +152,9 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(802, result['parameterCount'])
         self.assertEqual([HEAD], result['newlyMissing'])
         self.assertTrue(calls[0][0].endswith('/rest/v1/rpc/ffe_v3_push_revit_spaces'))
-        self.assertEqual({'apikey': rpc.PUBLISHABLE_KEY}, calls[0][1])
-        self.assertEqual({'name': 'Autodesk user'}, calls[0][2]['actor'])
+        self.assertTrue(all(headers == {'apikey': rpc.PUBLISHABLE_KEY, 'Authorization': 'Bearer user-token'}
+                            for _, headers, _ in calls))
+        self.assertNotIn('actor', calls[0][2])
         data['spaceGroups'] = [{'id': HEAD, 'name': 'Subset', 'members': ['0']}]
         self.assertFalse(cloud.PrepareSync(data, PROJECT, [HEAD])['chunks'][0]['final'])
         data['skippedCount'] = 1

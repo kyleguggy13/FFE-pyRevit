@@ -496,6 +496,8 @@ class HostSafetyTests(unittest.TestCase):
         self.window.Handler = self.handler
         self.window.ExternalEvent = NS(Raise=lambda: 'Accepted')
         self.window.SendResult = mock.Mock()
+        self.window.SendContext = mock.Mock()
+        self.api['LoadwiseSession'] = lambda: NS(Run=lambda work, credentials: work(mock.Mock()))
         self.handler.Window = self.window
 
     def send(self, message, source='file:///index.html'):
@@ -506,7 +508,7 @@ class HostSafetyTests(unittest.TestCase):
         snapshot = fixtures.snapshot()
         parameterData = {'spaces': {fixtures.SPACE: snapshot['rows'][0]['parameters']},
                          'catalog': [], 'issues': [], 'skippedCount': 0, 'unavailableCount': 0}
-        self.api.update(CreateCloudClient=mock.Mock(), PrepareSync=mock.Mock(wraps=fixtures.cloud.PrepareSync),
+        self.api.update(PrepareSync=mock.Mock(wraps=fixtures.cloud.PrepareSync),
                         PreviewSummary=fixtures.cloud.PreviewSummary,
                         ReadModelIdentity=mock.Mock(return_value=fixtures.MODEL),
                         CheckConnectedModel=fixtures.cloud.CheckConnectedModel,
@@ -517,7 +519,7 @@ class HostSafetyTests(unittest.TestCase):
                         SnapshotSteps=mock.Mock(return_value=iter([('spaces', 0, 0, None), snapshot])))
         callbacks = self.collection_dispatcher()
 
-        client = self.api['CreateCloudClient'].return_value
+        client = mock.Mock()
         client.get_revit_model.return_value = {'ok': True, 'model': fixtures.OTHER_MODEL, 'sync': None}
         self.window.Document = NS(IsValidObject=True, Equals=lambda document: True)
         self.window.Application = NS(Application=NS(Username='Autodesk user'))
@@ -548,7 +550,7 @@ class HostSafetyTests(unittest.TestCase):
         self.api['PrepareSync'].assert_not_called()
         request, work, complete = self.window.StartCloudWork.call_args.args
         self.window.CloudBusy = False
-        complete({'type': 'publishResult', 'requestId': request['requestId'], 'success': True, 'data': work()})
+        complete({'type': 'publishResult', 'requestId': request['requestId'], 'success': True, 'data': work(client)})
         self.assertFalse(self.window.CloudBusy)
         self.assertIsNone(self.window.PublishCollection)
         self.window.CloudStore.Ensure.assert_not_called()
@@ -612,7 +614,7 @@ class HostSafetyTests(unittest.TestCase):
         review = fixtures.cloud.PrepareSync(fixtures.snapshot(), fixtures.PROJECT)
         review['documentRevision'] = 0
         self.window.PublishReview = review
-        self.window.PublishClient = mock.Mock()
+        client = mock.Mock()
         self.window.CloudStore = NS(Ensure=mock.Mock())
         self.window.StartCloudWork = mock.Mock()
         self.window.SendContext = mock.Mock()
@@ -627,10 +629,10 @@ class HostSafetyTests(unittest.TestCase):
         self.window.HandlePublishRequest(request)
         self.window.CloudStore.Ensure.assert_called_once_with(fixtures.PROJECT)
         self.assertFalse(self.window.WritingTables)
-        self.window.PublishClient.push_revit_spaces.assert_not_called()
-        self.window.PublishClient.push_revit_spaces.return_value = {'created': 1, 'updated': 0, 'unchanged': 0}
-        self.window.StartCloudWork.call_args.args[1]()
-        self.window.PublishClient.push_revit_spaces.assert_called_once_with(review['chunks'][0])
+        client.push_revit_spaces.assert_not_called()
+        client.push_revit_spaces.return_value = {'created': 1, 'updated': 0, 'unchanged': 0}
+        self.window.StartCloudWork.call_args.args[1](client)
+        client.push_revit_spaces.assert_called_once_with(review['chunks'][0])
         self.assertEqual(fixtures.PROJECT, self.window.LinkedProjectId)
         self.window.SendContext.assert_called_once_with()
 
@@ -642,8 +644,8 @@ class HostSafetyTests(unittest.TestCase):
         review = fixtures.cloud.PrepareSync(fixtures.snapshot(), fixtures.PROJECT, model=fixtures.MODEL)
         review.update(documentRevision=0, modelConflict=True, connectedModel=fixtures.OTHER_MODEL)
         self.window.PublishReview = review
-        self.window.PublishClient = mock.Mock()
-        self.window.PublishClient.push_revit_spaces.return_value = {'created': 1, 'updated': 0, 'unchanged': 0}
+        client = mock.Mock()
+        client.push_revit_spaces.return_value = {'created': 1, 'updated': 0, 'unchanged': 0}
         self.window.CloudStore = NS(Ensure=mock.Mock())
         self.window.StartCloudWork = mock.Mock()
         self.window.SendContext = mock.Mock()
@@ -654,8 +656,8 @@ class HostSafetyTests(unittest.TestCase):
         self.window.CloudStore.Ensure.assert_not_called()
         self.window.StartCloudWork.assert_not_called()
         self.window.HandlePublishRequest(dict(request, replaceModel=True))
-        self.window.StartCloudWork.call_args.args[1]()
-        sent = self.window.PublishClient.push_revit_spaces.call_args.args[0]
+        self.window.StartCloudWork.call_args.args[1](client)
+        sent = client.push_revit_spaces.call_args.args[0]
         self.assertTrue(sent['replaceModel'])
         self.assertEqual(fixtures.MODEL['modelId'], sent['modelId'])
 
@@ -663,14 +665,13 @@ class HostSafetyTests(unittest.TestCase):
         import test_cloud_publish as fixtures
         client = mock.Mock()
         client.disconnect_revit_model.return_value = {'ok': True, 'disconnected': True, 'model': None}
-        self.api.update(CreateCloudClient=mock.Mock(return_value=client), ReleaseModel=fixtures.cloud.ReleaseModel,
+        self.api.update(ReleaseModel=fixtures.cloud.ReleaseModel,
                         ReadModelIdentity=mock.Mock(return_value=fixtures.MODEL))
         self.window.Document = NS(IsValidObject=True, Equals=lambda document: True)
         self.window.Application = NS(Application=NS(Username='Autodesk user'))
         self.window.CloudBusy = False
         self.window.PublishPlan = {'projects': [{'id': fixtures.PROJECT, 'name': 'Mechanical'}]}
         self.window.PublishReview = {'reviewId': 'review'}
-        self.window.PublishClient = mock.Mock()
         self.window.LinkedProjectId = linked
         self.window.StartupLinkedProjectId = linked
         self.window.FormaContext = None
@@ -694,6 +695,9 @@ class HostSafetyTests(unittest.TestCase):
         self.window.CloudStore.Clear.assert_not_called()
         answers.append('Yes')
         self.send(message)
+        self.assertEqual([], list(self.handler.Requests))
+        self.window.CloudStore.Clear.assert_not_called()
+        self.window.StartCloudWork.call_args.args[2]({'success': True})
         self.assertEqual(['publishDisconnect'], [request['action'] for request in self.handler.Requests])
         self.handler.Execute(NS(ActiveUIDocument=NS(Document=self.window.Document)))
         self.window.CloudStore.Clear.assert_called_once_with()
@@ -704,7 +708,7 @@ class HostSafetyTests(unittest.TestCase):
         self.window.SendContext.assert_called_once_with()
         client.disconnect_revit_model.assert_not_called()
         request, work = self.window.StartCloudWork.call_args.args
-        self.assertEqual({'projectId': fixtures.PROJECT, 'released': True}, work())
+        self.assertEqual({'projectId': fixtures.PROJECT, 'released': True}, work(client))
         client.disconnect_revit_model.assert_called_once_with({'projectId': fixtures.PROJECT,
                                                                'modelId': fixtures.MODEL['modelId']})
 
@@ -726,7 +730,7 @@ class HostSafetyTests(unittest.TestCase):
         self.window.Send = mock.Mock()
         request = {'action': 'publishCatalog', 'requestId': 'publish-1'}
         data = {'projects': []}
-        self.window.StartCloudWork(request, lambda: data)
+        self.window.StartCloudWork(request, lambda client: data)
         self.assertTrue(self.window.CloudBusy)
         self.window.Send.assert_not_called()
         callbacks.pop()()
@@ -734,10 +738,61 @@ class HostSafetyTests(unittest.TestCase):
         self.assertIs(data, self.window.PublishPlan)
         self.assertEqual('publishResult', self.window.Send.call_args.args[0]['type'])
         self.window.Send.reset_mock()
-        self.window.StartCloudWork(request, lambda: data)
+        self.window.StartCloudWork(request, lambda client: data)
         self.window.IsClosed = True
         callbacks.pop()()
         self.window.Send.assert_not_called()
+
+    def test_authentication_retries_on_dispatcher_and_resumes_original_request(self):
+        from ffe_supabase import RpcError
+
+        callbacks = []
+        client = mock.Mock()
+        work = mock.Mock(return_value={'projects': []})
+        first = ('user@ffeinc.us', 'incorrect')
+        second = ('user@ffeinc.us', 'correct')
+
+        def run(operation, credentials):
+            if credentials is None:
+                raise RpcError('Sign in required', 'SIGN_IN_REQUIRED')
+            if credentials == first:
+                raise RpcError('Check your password', 'SIGN_IN_FAILED')
+            return operation(client)
+
+        prompt = mock.Mock(side_effect=[first, second])
+        self.api.update(Action=lambda callback: callback,
+                        threading=NS(Thread=lambda target: NS(start=target)),
+                        PromptForLoadwiseSignIn=prompt, LoadwiseSession=lambda: NS(Run=run))
+        self.window.Dispatcher = NS(BeginInvoke=callbacks.append)
+        self.window.Send = mock.Mock()
+        self.window.StartCloudWork({'action': 'publishCatalog', 'requestId': 'publish-1'}, work)
+        prompt.assert_not_called()
+        callbacks.pop(0)()
+        callbacks.pop(0)()
+        self.assertTrue(self.window.CloudBusy)
+        prompt.assert_has_calls([mock.call(self.window, '', None),
+                                 mock.call(self.window, 'user@ffeinc.us', 'Check your password')])
+        callbacks.pop(0)()
+        work.assert_called_once_with(client)
+        self.assertFalse(self.window.CloudBusy)
+        self.assertEqual(self.window.Send.call_args.args[0]['requestId'], 'publish-1')
+
+    def test_canceling_sign_in_does_not_queue_a_publish_write(self):
+        from ffe_supabase import RpcError
+
+        auth = mock.Mock(side_effect=RpcError('Sign in required', 'SIGN_IN_REQUIRED'))
+        self.api.update(Action=lambda callback: callback,
+                        threading=NS(Thread=lambda target: NS(start=target)),
+                        PromptForLoadwiseSignIn=mock.Mock(return_value=None),
+                        LoadwiseSession=lambda: NS(Run=auth))
+        self.window.CloudBusy = False
+        self.window.Dispatcher = NS(BeginInvoke=lambda callback: callback())
+        self.window.Send = mock.Mock()
+        self.send({'action': 'publishCommit', 'documentKey': 'doc', 'requestId': 'publish-1',
+                   'reviewId': '67eb1d26-0ec6-4f6e-8044-f6b822380be8'})
+        self.assertEqual([], list(self.handler.Requests))
+        self.assertTrue(self.window.Send.call_args.args[0]['canceled'])
+        self.assertFalse(self.window.CloudBusy)
 
     def test_publish_failure_is_correlated_and_never_uses_saved_table_results(self):
         self.window.Send = mock.Mock()

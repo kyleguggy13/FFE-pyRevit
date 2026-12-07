@@ -44,7 +44,7 @@ if LibraryDirectory not in sys.path:
 from ffe_webview2 import load_webview2_types, format_webview2_error
 from revit_data_table import BuildSnapshot, SnapshotSteps, ValidateRequest, NavigateSpaces, PublishActions
 from saved_tables import RevitTableStore, CaptureLayout, ResolveLayout, TableMetadata, ValidateLayout
-from ffe_supabase import Client as CloudClient
+from loadwise_auth import LoadwiseSession, PromptForLoadwiseSignIn
 from cloud_publish import (CloudProjectStore, LoadCatalog, PrepareSync, PreviewSummary, SelectSyncRows, SyncReview,
                            ReadModelIdentity, CheckConnectedModel, ReleaseModel)
 from forma_project import ReadFormaContext, CheckFormaProject, CreateFormaProject
@@ -58,12 +58,6 @@ except NameError:
 
 Logger = script.get_logger()
 SupportDirectory = os.path.join(ScriptDirectory, "support")
-
-
-def CreateCloudClient(application):
-    """Label Loadwise updates with the Revit user name; no client identity is required."""
-    name = u"{0}".format(application.Username or os.environ.get("USERNAME") or "Revit").strip() or "Revit"
-    return CloudClient(actor_name=name[:200])
 
 
 class DataTableEventHandler(IExternalEventHandler):
@@ -123,8 +117,7 @@ class DataTableWindow(Window):
     """Own a document-bound WebView and release all modeless resources on close."""
 
     def __init__(self, uiApplication, document, snapshot, handler, externalEvent,
-                 webViewType, creationType, tableStore=None, formaContext=None,
-                 startupClient=None, linkedProjectId=None):
+                 webViewType, creationType, tableStore=None, formaContext=None, linkedProjectId=None):
         Window.__init__(self)
         self.Document = document
         self.DocumentKey = snapshot["documentKey"]
@@ -145,7 +138,6 @@ class DataTableWindow(Window):
         self.CloudBusy = False
         self.FormaContext = formaContext
         self.FormaProject = None
-        self.StartupClient = startupClient
         self.StartupLinkedProjectId = linkedProjectId
         # The project saved in this model, refreshed whenever it is read or written in an API context.
         self.LinkedProjectId = linkedProjectId
@@ -153,7 +145,6 @@ class DataTableWindow(Window):
         self.PendingFormaResponse = None
         self.PublishPlan = None
         self.PublishReview = None
-        self.PublishClient = None
         self.PublishCollection = None
         self.DocumentRevision = 0
         self.CloudStore = CloudProjectStore(document, DB)
@@ -272,7 +263,10 @@ class DataTableWindow(Window):
                 self.Send({"type": "publishResult", "action": request["action"], "requestId": request["requestId"],
                            "success": True, "data": {"canceled": True}})
                 return
-            self.QueueRequest(request)
+            if request["action"] in ("publishCommit", "publishDisconnect"):
+                self.QueueAuthenticatedWrite(request)
+            else:
+                self.QueueRequest(request)
         except Exception as error:
             if isinstance(message, dict) and message.get("requestId"):
                 self.SendTableFailure(message, error)
@@ -289,6 +283,22 @@ class DataTableWindow(Window):
         except Exception:
             self.Handler.Requests.pop()
             raise
+
+    def QueueAuthenticatedWrite(self, request):
+        """Preflight sign-in before allowing a sync or disconnect to change model metadata."""
+        if self.CloudBusy:
+            raise ValueError("A sync request is already running. Wait for it to finish.")
+
+        def complete(response):
+            if not response["success"]:
+                self.Send(response)
+                return
+            try:
+                self.QueueRequest(request)
+            except Exception as error:
+                self.SendTableFailure(request, error)
+
+        self.StartCloudWork(request, lambda client: None, complete)
 
     def SetSnapshot(self, snapshot):
         """Update the displayed snapshot and its saved model metadata."""
@@ -385,14 +395,10 @@ class DataTableWindow(Window):
         if not context.get("available"):
             self.SendResult("warning", context["reason"])
             return
-        client = self.StartupClient
-        if client is None:
-            self.SendResult("warning", "Could not initialize the project connection. Local Space browsing is available.")
-            return
         linkedId = self.StartupLinkedProjectId
         request = {"action": "formaLookup", "requestId": str(uuid.uuid4())}
         self.SendResult("info", "Checking the Autodesk Forma project connection...")
-        self.StartCloudWork(request, lambda: CheckFormaProject(client, context, linkedId), self.OnFormaLookup)
+        self.StartCloudWork(request, lambda client: CheckFormaProject(client, context, linkedId), self.OnFormaLookup)
 
     def OnFormaLookup(self, response):
         """Prompt on the UI dispatcher only after a successful missing-project lookup."""
@@ -403,6 +409,9 @@ class DataTableWindow(Window):
             return
         self.PendingFormaResponse = None
         if not response["success"]:
+            if response.get("canceled"):
+                self.SendResult("info", "Loadwise sign-in canceled. You can still browse Spaces.")
+                return
             message = response["message"]
             if response.get("code") == "PGRST202":
                 message = "The Loadwise API v3 is unavailable. Check FFE-Mechanical's database setup, then reopen HVAC Data."
@@ -432,16 +441,17 @@ class DataTableWindow(Window):
                 self.SendResult("info", "Project setup canceled.")
                 return
         requestId = str(uuid.uuid4())
-        client = self.StartupClient
         request = {"action": "formaCreate", "requestId": requestId}
 
-        def create():
+        def create(client):
             return CreateFormaProject(client, plan, name)
 
         def completed(result):
             if result["success"]:
                 self.FormaProject = result["data"]["project"]
                 self.SendResult("success", u"Project ready: {0}. Use Sync Spaces to collect and confirm Space updates.".format(self.FormaProject["name"]))
+            elif result.get("canceled"):
+                self.SendResult("info", result["message"])
             elif result.get("retry"):
                 retry = MessageBox.Show(self, "The project request could not be confirmed. Retry the same request?\n\n" + result["message"],
                                         "Project connection", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
@@ -462,15 +472,13 @@ class DataTableWindow(Window):
         if action == "publishCatalog":
             self.PublishPlan = None
             self.PublishReview = None
-            self.PublishClient = None
             self.SetSnapshot(self.Snapshot)
             self.SendSnapshot()
             linkedId = self.CloudStore.Read()
             self.SetLinkedProject(linkedId)
             preferred = (getattr(self, "FormaProject", None) or {}).get("projectId")
-            client = CreateCloudClient(self.Application.Application)
             context = getattr(self, "FormaContext", None)
-            self.StartCloudWork(request, lambda: LoadCatalog(client, linkedId, preferred, context))
+            self.StartCloudWork(request, lambda client: LoadCatalog(client, linkedId, preferred, context))
             return
         if action == "publishCommit":
             review = self.PublishReview
@@ -489,8 +497,7 @@ class DataTableWindow(Window):
             finally:
                 self.WritingTables = False
             self.SetLinkedProject(review["request"]["projectId"])
-            client = self.PublishClient
-            self.StartCloudWork(request, lambda: SyncReview(client, review))
+            self.StartCloudWork(request, lambda client: SyncReview(client, review))
             return
         if action == "publishDisconnect":
             self.DisconnectProject(request)
@@ -549,7 +556,6 @@ class DataTableWindow(Window):
         """Clear the model's saved connection in Revit, then release the project in Loadwise off-thread."""
         self.PublishPlan = None
         self.PublishReview = None
-        self.PublishClient = None
         projectId = self.CloudStore.Read()
         if projectId is None:
             self.SetLinkedProject(None)
@@ -567,8 +573,7 @@ class DataTableWindow(Window):
             self.WritingTables = False
         self.StartupLinkedProjectId = None
         self.SetLinkedProject(None)
-        client = CreateCloudClient(self.Application.Application)
-        self.StartCloudWork(request, lambda: ReleaseModel(client, projectId, model))
+        self.StartCloudWork(request, lambda client: ReleaseModel(client, projectId, model))
 
     def CollectPublishReview(self, request):
         """Run the model scans in resumable API steps and return plain data."""
@@ -610,10 +615,9 @@ class DataTableWindow(Window):
         revision = collection["revision"]
         snapshot = data["snapshot"]
         model = collection["model"]
-        client = CreateCloudClient(self.Application.Application)
         self.Send({"type": "publishProgress", "requestId": request["requestId"], "stage": "preview"})
 
-        def prepare():
+        def prepare(client):
             review = PrepareSync(snapshot, request["projectId"], request.get("groupIds"), data["parameters"], model)
             # Read-only lookup, so a conflict is shown in the preview before anything is written.
             CheckConnectedModel(client, review)
@@ -629,7 +633,6 @@ class DataTableWindow(Window):
             review, response["data"] = response["data"]
             review["documentRevision"] = revision
             self.PublishReview = review
-            self.PublishClient = client
             self.Snapshot = snapshot
             self.Outdated = False
             self.Send(response)
@@ -674,22 +677,23 @@ class DataTableWindow(Window):
         self.CloudBusy = False
         self.SendContext()
 
-    def StartCloudWork(self, request, work, onComplete=None):
-        """Run plain-data work off-thread and deliver results on the WPF dispatcher."""
+    def StartCloudWork(self, request, work, onComplete=None, credentials=None):
+        """Run authenticated work off-thread and handle sign-in on the WPF dispatcher."""
         self.CloudBusy = True
         if onComplete is not None:
             self.SendContext()
+        email = credentials[0] if credentials else None
 
         def run():
             response = {"type": "publishResult", "action": request["action"], "requestId": request["requestId"]}
             try:
-                result = work()
+                result = LoadwiseSession().Run(work, credentials)
                 response.update(success=True, data=result)
             except Exception as error:
                 status = getattr(error, "status", None)
                 code = getattr(error, "code", None)
                 retry = request["action"] in ("publishCommit", "formaCreate") and (
-                    code in ("NETWORK_ERROR", "INVALID_RESPONSE", "57014")
+                    code in ("NETWORK_ERROR", "INVALID_RESPONSE", "SIGN_IN_REQUIRED", "57014")
                     or (status is not None and status >= 500)
                     or (status is None and isinstance(error, (IOError, OSError))))
                 message = str(error)
@@ -700,6 +704,21 @@ class DataTableWindow(Window):
             def complete():
                 if self.IsClosed:
                     return
+                code = response.get("code")
+                needsSignIn = code == "SIGN_IN_FAILED" or (code == "SIGN_IN_REQUIRED" and email is None)
+                if self.DocumentActive and needsSignIn:
+                    try:
+                        message = response["message"] if code == "SIGN_IN_FAILED" else None
+                        entered = PromptForLoadwiseSignIn(self, email or "", message)
+                        if entered and not self.IsClosed and self.DocumentActive:
+                            self.StartCloudWork(request, work, onComplete, entered)
+                            return
+                        response.update(canceled=True, message="Loadwise sign-in canceled.")
+                    except Exception as error:
+                        Logger.warning("Could not start Loadwise sign-in: {0}".format(error))
+                        response.update(message="Could not open Loadwise sign-in. Try again.")
+                if self.IsClosed:
+                    return
                 self.CloudBusy = False
                 if onComplete is not None:
                     self.SendContext()
@@ -707,9 +726,8 @@ class DataTableWindow(Window):
                     return
                 if request["action"] == "publishCatalog" and response["success"]:
                     self.PublishPlan = response["data"]
-                elif request["action"] == "publishCommit" and not response.get("retry"):
+                elif request["action"] == "publishCommit" and not (response.get("retry") or response.get("canceled")):
                     self.PublishReview = None
-                    self.PublishClient = None
                 self.Send(response)
 
             try:
@@ -860,27 +878,20 @@ def Main():
     try:
         snapshot = BuildSnapshot(document, str(uuid.uuid4()), DB)
         formaContext = ReadFormaContext(document, DB)
-        startupClient, linkedProjectId, linkError = None, None, None
+        linkedProjectId = None
         # Every model's saved connection is read here, so Disconnect model is offered before any sync.
         try:
             linkedProjectId = CloudProjectStore(document, DB).Read()
         except Exception as error:
-            linkError = error
             Logger.warning("Could not read the saved Loadwise project connection: {0}".format(error))
-        if formaContext and formaContext.get("available"):
-            try:
-                if linkError is not None:
-                    raise linkError
-                startupClient = CreateCloudClient(uiApplication.Application)
-            except Exception as error:
-                Logger.warning("Could not initialize Forma project connection: {0}".format(error))
+            if formaContext and formaContext.get("available"):
                 formaContext = {"available": False, "reason": "Could not read the saved project connection. Local Space browsing is available. " + str(error)}
         webViewType, creationType = load_webview2_types()
         handler = DataTableEventHandler()
         externalEvent = ExternalEvent.Create(handler)
         window = DataTableWindow(uiApplication, document, snapshot, handler, externalEvent,
                                  webViewType, creationType, RevitTableStore(document, DB),
-                                 formaContext, startupClient, linkedProjectId)
+                                 formaContext, linkedProjectId)
         window.Subscribe()
         _DATA_TABLE_WINDOWS.append(window)
         window.Show()

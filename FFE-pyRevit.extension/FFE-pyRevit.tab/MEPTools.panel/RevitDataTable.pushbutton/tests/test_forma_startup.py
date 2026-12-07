@@ -30,7 +30,6 @@ def host():
     window.DocumentActive = True
     window.PendingFormaResponse = None
     window.FormaProject = None
-    window.StartupClient = Mock()
     window.StartupLinkedProjectId = None
     window.FormaContext = {'available': True, 'formaProjectId': str(uuid.uuid4()),
                            'formaProjectName': '12345 - Building', 'formaHubId': 'b.hub', 'cloudModelGuid': str(uuid.uuid4())}
@@ -52,19 +51,18 @@ class StartupTests(unittest.TestCase):
         api['MessageBox'].Show.assert_called_once()
         self.assertIn(window.FormaContext['formaProjectName'], api['MessageBox'].Show.call_args.args[1])
         self.assertIn(window.FormaContext['formaProjectId'], api['MessageBox'].Show.call_args.args[1])
-        window.StartupClient.ensure_forma_project.assert_not_called()
         window.StartCloudWork.assert_not_called()
 
     def test_yes_defers_creation_to_worker_and_records_shared_destination(self):
         window, api = host(); api['MessageBox'].Show.return_value = 'Yes'
         window.OnFormaLookup(self.response(window))
-        window.StartupClient.ensure_forma_project.assert_not_called()
         request, work, complete = window.StartCloudWork.call_args.args
         self.assertEqual(request['action'], 'formaCreate')
         project = {'projectId': str(uuid.uuid4()), 'name': '12345 - Building'}
-        window.StartupClient.ensure_forma_project.return_value = {'ok': True, 'created': True, 'project': project}
-        result = work()
-        payload = window.StartupClient.ensure_forma_project.call_args.args[0]
+        client = Mock()
+        client.ensure_forma_project.return_value = {'ok': True, 'created': True, 'project': project}
+        result = work(client)
+        payload = client.ensure_forma_project.call_args.args[0]
         self.assertEqual(payload['formaProjectId'], window.FormaContext['formaProjectId'])
         self.assertNotIn('requestId', payload)
         self.assertEqual(payload['name'], window.FormaContext['formaProjectName'])
@@ -91,8 +89,9 @@ class StartupTests(unittest.TestCase):
         api['MessageBox'].Show.return_value = 'Yes'
         api['forms'].ask_for_string.return_value = 'Name from Forma'
         window.OnFormaLookup(self.response(window))
-        window.StartCloudWork.call_args.args[1]()
-        self.assertEqual(window.StartupClient.ensure_forma_project.call_args.args[0]['name'], 'Name from Forma')
+        client = Mock()
+        window.StartCloudWork.call_args.args[1](client)
+        self.assertEqual(client.ensure_forma_project.call_args.args[0]['name'], 'Name from Forma')
 
     def test_inactive_and_closed_documents_do_not_prompt(self):
         window, api = host(); window.DocumentActive = False
@@ -108,10 +107,11 @@ class StartupTests(unittest.TestCase):
         window, api = host()
         window.BeginProjectLookup(); window.BeginProjectLookup()
         self.assertEqual(window.StartCloudWork.call_count, 1)
-        window.StartupClient.find_forma_project.return_value = {'project': None}
-        result = window.StartCloudWork.call_args.args[1]()
+        client = Mock()
+        client.find_forma_project.return_value = {'project': None}
+        result = window.StartCloudWork.call_args.args[1](client)
         self.assertIsNone(result['project'])
-        window.StartupClient.ensure_forma_project.assert_not_called()
+        client.ensure_forma_project.assert_not_called()
 
     def test_transient_creation_retry_reuses_original_request_id(self):
         window, api = host(); api['MessageBox'].Show.return_value = 'Yes'
@@ -124,14 +124,12 @@ class StartupTests(unittest.TestCase):
     def test_sync_catalog_uses_forma_destination_and_project_binding(self):
         window, api = host()
         api['LoadCatalog'] = Mock(return_value={})
-        api['CreateCloudClient'] = Mock()
-        window.Application = NS(Application=object())
         window.CloudBusy = False
         project_id = str(uuid.uuid4())
         window.CloudStore = NS(Read=lambda: project_id)
         window.FormaProject = {'projectId': project_id, 'name': 'Building'}
         window.HandlePublishRequest({'action': 'publishCatalog', 'requestId': 'catalog-1'})
-        window.StartCloudWork.call_args.args[1]()
+        window.StartCloudWork.call_args.args[1](Mock())
         self.assertEqual(api['LoadCatalog'].call_args.args[1:], (project_id, project_id, window.FormaContext))
 
 

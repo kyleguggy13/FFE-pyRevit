@@ -310,6 +310,12 @@
       const action = this.pending.action;
       this.pending = null;
       if (action === "publishReview") byId("publish-collection").hidden = true;
+      if (message.canceled && (action !== "publishDisconnect" || this.options.getConnection?.())) {
+        this.options.status(message.message);
+        this.options.setBusy(false);
+        this.update();
+        return;
+      }
       if (action === "publishDisconnect") {
         this.handleDisconnect(message);
         this.options.setBusy(false);
