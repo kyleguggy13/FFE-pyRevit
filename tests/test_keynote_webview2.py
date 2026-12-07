@@ -91,6 +91,7 @@ class KeynoteWebView2Tests(unittest.TestCase):
         self.api = {
             'os': types.SimpleNamespace(
                 path=types.SimpleNamespace(dirname=ntpath.dirname, join=ntpath.join,
+                                           normcase=ntpath.normcase,
                                            isfile=lambda path: path in self.host.files),
                 environ=self.environ, pathsep=';'),
             'Assembly': types.SimpleNamespace(LoadFrom=self.host.load),
@@ -126,6 +127,37 @@ class KeynoteWebView2Tests(unittest.TestCase):
         self.assertEqual(wpf.webview_python_type, self.load()[0])
         self.assertEqual([], self.host.loads)
         self.assertEqual([], self.host.inspections)
+
+    def test_reuses_revit_2026_pair_loaded_in_two_contexts_with_pyrevit_winforms(self):
+        revit = r'C:\Program Files\Autodesk\Revit 2026'
+        sdk = '1.0.2478.35'
+        core, wpf = self.host.add_pair(revit, sdk)
+        other_core, other_wpf = self.host.add_pair(revit, sdk)
+        other_core.Location = other_core.Location.swapcase()
+        winforms = self.host.add('Microsoft.Web.WebView2.WinForms', PYREVIT, NEW)
+        wpf.bound_core = core
+        other_wpf.bound_core = other_core
+        self.host.loaded.extend([wpf, other_core, winforms, core, other_wpf])
+
+        self.assertEqual((wpf.webview_python_type, wpf.creation_python_type), self.load())
+        self.assertEqual([], self.host.loads)
+        self.assertEqual([], self.host.inspections)
+        self.assertTrue(self.environ['PATH'].startswith(revit + ';'))
+
+    def test_tries_another_wpf_context_when_the_first_binds_to_an_incompatible_core(self):
+        core, wpf = self.host.add_pair(REVIT, OLD)
+        other_core, other_wpf = self.host.add_pair(REVIT, OLD)
+        wpf.bound_core = self.host.add(CORE, PYREVIT, NEW)
+        other_wpf.bound_core = other_core
+        self.host.loaded.extend([core, wpf, other_core, other_wpf])
+
+        self.assertEqual(other_wpf.webview_python_type, self.load()[0])
+        self.assertEqual([], self.host.loads)
+
+        other_wpf.bound_core = wpf.bound_core
+        with self.assertRaisesRegex(Exception, 'bound to an unexpected Core'):
+            self.load()
+        self.assertEqual([], self.host.loads)
 
     def test_loaded_core_selects_matching_wpf_from_its_directory(self):
         core, wpf = self.host.add_pair(REVIT, OLD)
@@ -230,7 +262,7 @@ class KeynoteWebView2Tests(unittest.TestCase):
         with self.assertRaisesRegex(Exception, 'different WebView2 WPF assembly than selected'):
             self.load()
 
-    def test_multiple_loaded_core_contexts_are_rejected(self):
+    def test_multiple_loaded_core_locations_are_rejected(self):
         self.host.loaded.extend(self.host.add(CORE, directory, NEW)
                                 for directory in (PYREVIT, REVIT))
         with self.assertRaisesRegex(Exception, 'Multiple WebView2'):

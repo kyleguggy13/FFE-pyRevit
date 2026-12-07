@@ -634,6 +634,21 @@ def webview2_core_identity(assembly_name):
     return "Microsoft.Web.WebView2.Core," + assembly_name.FullName.split(",", 1)[1]
 
 
+def is_same_webview2_assembly_file(assembly, other):
+    """Recognize copies of the same SDK DLL loaded in separate CLR contexts."""
+    if assembly == other:
+        return True
+    if assembly.GetName().FullName != other.GetName().FullName:
+        return False
+    try:
+        location = assembly.Location
+        other_location = other.Location
+    except Exception:
+        return False
+    return bool(location and other_location and
+                os.path.normcase(location) == os.path.normcase(other_location))
+
+
 def load_webview2_types():
     """Select one compatible Core/WPF pair and verify the actual CLR dependency binding."""
     core_name = "Microsoft.Web.WebView2.Core"
@@ -643,11 +658,12 @@ def load_webview2_types():
         loaded = get_loaded_webview2_assemblies()
         cores = [assembly for assembly in loaded if assembly.GetName().Name == core_name]
         wpfs = [assembly for assembly in loaded if assembly.GetName().Name == wpf_name]
-        # Multiple load contexts can expose incompatible types even with identical names.
-        if len(cores) > 1 or len(wpfs) > 1:
-            raise Exception("Multiple WebView2 Core or WPF assemblies are already loaded.")
         core = cores[0] if cores else None
         wpf = wpfs[0] if wpfs else None
+        if (any(not is_same_webview2_assembly_file(core, other) for other in cores[1:]) or
+                any(not is_same_webview2_assembly_file(wpf, other) for other in wpfs[1:])):
+            raise Exception("Multiple WebView2 Core or WPF assemblies are loaded and "
+                            "could not be verified as copies of the same DLL.")
         expected_core = core.GetName().FullName if core is not None else None
         expected_wpf = wpf.GetName().FullName if wpf is not None else None
         if wpf is not None:
@@ -714,23 +730,33 @@ def load_webview2_types():
         if core.GetName().FullName != expected_core:
             raise Exception("The CLR loaded a different WebView2 Core assembly than selected.")
         if wpf is None:
-            wpf = Assembly.LoadFrom(wpf_path)
-        if wpf.GetName().FullName != expected_wpf:
-            raise Exception("The CLR loaded a different WebView2 WPF assembly than selected.")
-        if get_webview2_core_reference(wpf) != expected_core:
-            raise Exception("The selected WebView2 WPF assembly references a different Core SDK.")
+            wpfs = [Assembly.LoadFrom(wpf_path)]
 
-        webview_type = wpf.GetType("Microsoft.Web.WebView2.Wpf.WebView2", True)
-        creation_type = wpf.GetType("Microsoft.Web.WebView2.Wpf.CoreWebView2CreationProperties", True)
-        # Reading the property's type resolves the dependency through the CLR. File
-        # names alone cannot detect a binding redirected to another add-in's Core.
-        bound_core = webview_type.GetProperty("CoreWebView2").PropertyType.Assembly
-        if bound_core != core:
-            raise Exception("WebView2 WPF bound to an unexpected Core assembly: {0}".format(
-                describe_webview2_assembly(bound_core)))
+        # Revit can load the same WPF DLL in multiple contexts. Keep both types
+        # from one WPF instance and verify the Core it actually binds to.
+        for index, candidate_wpf in enumerate(wpfs):
+            try:
+                if candidate_wpf.GetName().FullName != expected_wpf:
+                    raise Exception("The CLR loaded a different WebView2 WPF assembly than selected.")
+                if get_webview2_core_reference(candidate_wpf) != expected_core:
+                    raise Exception("The selected WebView2 WPF assembly references a different Core SDK.")
+
+                webview_type = candidate_wpf.GetType("Microsoft.Web.WebView2.Wpf.WebView2", True)
+                creation_type = candidate_wpf.GetType(
+                    "Microsoft.Web.WebView2.Wpf.CoreWebView2CreationProperties", True)
+                bound_core = webview_type.GetProperty("CoreWebView2").PropertyType.Assembly
+                if not is_same_webview2_assembly_file(core, bound_core):
+                    raise Exception("WebView2 WPF bound to an unexpected Core assembly: {0}".format(
+                        describe_webview2_assembly(bound_core)))
+                break
+            except Exception as candidate_error:
+                if index == len(wpfs) - 1:
+                    raise
+                details.append("Could not use WPF: {0} | {1}".format(
+                    describe_webview2_assembly(candidate_wpf), candidate_error))
 
         try:
-            native_dir = os.path.dirname(core.Location) if core.Location else None
+            native_dir = os.path.dirname(bound_core.Location) if bound_core.Location else None
         except Exception:
             native_dir = None
         if native_dir and native_dir not in os.environ.get("PATH", "").split(os.pathsep):
