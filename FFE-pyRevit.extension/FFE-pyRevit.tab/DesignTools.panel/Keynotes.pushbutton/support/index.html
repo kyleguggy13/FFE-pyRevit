@@ -265,6 +265,7 @@
             <button id="add-root" class="btn btn-outline-dark action-button" type="button">Add Parent</button>
             <button id="add-sequence" class="btn btn-outline-dark action-button" type="button" disabled>Add Note in Sequence</button>
             <button id="add-sub-note" class="btn btn-outline-dark action-button" type="button" disabled>Add Sub-Note</button>
+            <button id="review-pending" class="btn btn-outline-dark action-button" type="button" hidden>Review Web Notes</button>
             <button id="duplicate-row" class="btn btn-primary action-button" type="button" disabled>Duplicate</button>
             <button id="delete-row" class="btn btn-danger action-button" type="button" disabled>Delete</button>
           </div>
@@ -430,6 +431,17 @@
           </div>
         </aside>
       </main>
+
+      <dialog id="pending-dialog" class="settings-dialog" aria-labelledby="pending-heading">
+        <div class="model-issues-heading">
+          <h2 id="pending-heading">Pending Web Notes</h2>
+          <button id="close-pending" class="sidebar-toggle model-issues-close" type="button" aria-label="Close review">x</button>
+        </div>
+        <div class="settings-body">
+          <p>Import a request into the editor, then Save to update the shared file. The request clears after the file is mirrored.</p>
+          <div id="pending-list" aria-live="polite"></div>
+        </div>
+      </dialog>
 
       <dialog id="about-dialog" class="settings-dialog" aria-labelledby="about-heading">
         <div class="model-issues-heading">

@@ -1,6 +1,6 @@
 # Revit 2024/2025/2026 acceptance checks
 
-Use disposable projects after deploying `supabase/keynote_manager.sql`, `supabase/keynote_annotation_library.sql`, and `supabase/keynote_library_identity.sql` in that order, then running both annotation and identity SQL acceptance scripts. Reapply identity last when rerunning older migrations.
+Use disposable projects once the database tests and migrations in [FFE-KeynoteManager-Analytics](https://github.com/FFE-Inc/FFE-KeynoteManager-Analytics/tree/main/supabase) have passed and deployed.
 
 ## WebView2 startup compatibility
 

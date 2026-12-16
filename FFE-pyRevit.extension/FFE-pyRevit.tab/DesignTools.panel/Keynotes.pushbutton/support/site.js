@@ -3834,6 +3834,110 @@
     renderAll();
   }
 
+  // Older Supabase installations have no queue. Keep file editing available
+  // even if this optional read fails. Review always fetches fresh requests.
+  function checkWebNotes() {
+    var source = pendingSource();
+    var generation = state.loadGeneration;
+    var db = dbManager();
+    state.webNotesAvailable = false;
+    if (!source || !db || !db.getPendingKeynotes) { return; }
+    db.getPendingKeynotes(source).then(function (requests) {
+      if (state.loadGeneration !== generation || pendingSource() !== source) { return; }
+      state.webNotesAvailable = true;
+      var button = byId("review-pending");
+      if (button) {
+        button.textContent = "Review Web Notes" + (requests.length ? " (" + requests.length + ")" : "");
+        renderRowActions();
+      }
+    }).catch(function () { /* Optional workflow. Refresh retries discovery. */ });
+  }
+
+  function pendingSource() {
+    return !isAnnotationOnly() && sourceAvailable() && state.dbReady && state.dbSnapshot &&
+      state.payload.libraryId === state.dbSnapshot.libraryId && state.payload.libraryId;
+  }
+
+  function pendingConflict(request, libraryId, generation) {
+    if (!libraryId || pendingSource() !== libraryId || generation !== state.loadGeneration ||
+        state.saving || state.storageBusy || isModelSafeModeActive() || hasBlockingSourceIssue()) {
+      return "Refresh the project and review this request again.";
+    }
+    if (!request || !trim(request.key) || !trim(request.text) || !trim(request.parentKey)) {
+      return "Request is incomplete or withdrawn.";
+    }
+    var parent = state.entries.find(function (entry) { return entry.key === request.parentKey; });
+    if (!parent) { return "Parent missing. Refresh or choose another parent in Analytics."; }
+    if (state.entries.some(function (entry) { return trim(entry.key) === request.key; })) {
+      return "Key already present. Check the editor and refresh after Save.";
+    }
+    var reserved = Object.create(null);
+    addRemoteReservedKeys(reserved);
+    if (isEntryRemotelyClaimed(parent) || reserved[request.key]) {
+      return "This key or its parent is being edited. Refresh before retrying.";
+    }
+    return "";
+  }
+
+  function importPendingKeynote(request, libraryId, generation) {
+    var message = pendingConflict(request, libraryId, generation);
+    if (message) { throw new Error(message); }
+    var before = beginHistoryMutation();
+    var entry = {
+      id: makeLocalId(), key: request.key, text: request.text, parentKey: request.parentKey,
+      lineNumber: null, originalIndex: state.entries.length
+    };
+    state.entries.push(entry);
+    setSelectionForEntry(entry);
+    markDirty();
+    syncLocalEditClaims();
+    completeHistoryMutation("Import web keynote", before);
+    renderAll();
+    setStatus({ status: "warning", message: "Imported " + entry.key + ". Save to update the shared file." });
+  }
+
+  function reviewPendingKeynotes() {
+    var libraryId = pendingSource();
+    var generation = state.loadGeneration;
+    var db = dbManager();
+    if (!libraryId || !db || !db.getPendingKeynotes) { return; }
+    var dialog = byId("pending-dialog");
+    var list = byId("pending-list");
+    var review = {};
+    dialog.currentReview = review;
+    list.textContent = "Loading...";
+    dialog.showModal();
+    function active() { return dialog.open && dialog.currentReview === review; }
+    function failure(error) {
+      if (active()) { list.textContent = "Unable to import. " + error.message; }
+    }
+    db.getPendingKeynotes(libraryId).then(function (requests) {
+      if (!active()) { return; }
+      list.textContent = requests.length ? "" : "No pending web notes.";
+      requests.forEach(function (request) {
+        var row = document.createElement("div");
+        row.textContent = request.key + " (under " + request.parentKey + ") - " + request.text;
+        var button = document.createElement("button");
+        var conflict = pendingConflict(request, libraryId, generation);
+        button.type = "button";
+        button.className = "btn btn-primary action-button";
+        button.disabled = Boolean(conflict);
+        button.textContent = conflict || "Import into editor";
+        button.addEventListener("click", function () {
+          if (!active() || button.disabled) { return; }
+          button.disabled = true;
+          db.getPendingKeynotes(libraryId).then(function (fresh) {
+            if (!active()) { return; }
+            importPendingKeynote(fresh.find(function (item) { return item.id === request.id; }), libraryId, generation);
+            dialog.close();
+          }).catch(failure);
+        });
+        row.appendChild(button);
+        list.appendChild(row);
+      });
+    }).catch(failure);
+  }
+
   function renderRowActions() {
     var selectedNote = selectedNoteEntry();
     var target = selectedNote || selectedDivisionEntry();
@@ -3848,6 +3952,11 @@
     var subNoteParentClaimed = selectedNote && isEntryRemotelyClaimed(selectedNote);
     var safeMode = isModelSafeModeActive();
 
+    var pendingButton = byId("review-pending");
+    if (pendingButton) {
+      pendingButton.hidden = !state.webNotesAvailable || !pendingSource();
+      pendingButton.disabled = safeMode || state.saving || state.storageBusy || hasBlockingSourceIssue();
+    }
     if (addRootButton) {
       addRootButton.disabled = safeMode;
     }
@@ -4716,6 +4825,7 @@
       state.payload.datasetVersion = snapshot.datasetVersion || 0;
     }
 
+    checkWebNotes();
     mergeSnapshotMetadataInto(state.entries, snapshot);
     mergeSnapshotMetadataInto(state.baselineEntries, snapshot);
 
@@ -6665,6 +6775,8 @@
       }
     });
 
+    bindClick("review-pending", reviewPendingKeynotes);
+    bindClick("close-pending", function () { byId("pending-dialog").close(); });
     bindClick("add-root", addRoot);
     bindClick("add-sequence", addNoteInSequence);
     bindClick("add-sub-note", addSubNote);

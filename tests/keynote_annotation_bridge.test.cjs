@@ -10,7 +10,7 @@ function harness(db = {}) {
   const context = { Promise, console, setTimeout, clearTimeout, setInterval, clearInterval };
   vm.createContext(context);
   const hooks = `
-    globalScope.testApi = { state: state, saveData: saveData, setPlacementMode: setPlacementMode,
+    globalScope.testApi = { state: state, saveData: saveData, importPendingKeynote: importPendingKeynote, setPlacementMode: setPlacementMode,
       attachSupabaseLibrary: attachSupabaseLibrary, processRemoteEntryChange: processRemoteEntryChange,
       ensureLibraryBeforeAnalyticsSync: ensureLibraryBeforeAnalyticsSync,
       subscribeToLibrary: subscribeToLibrary,
@@ -57,6 +57,33 @@ function harness(db = {}) {
   state.dirty = true;
   return context;
 }
+
+test('web additions require the same connected file and stage one undoable edit before Save', () => {
+  const h = harness();
+  const {state, importPendingKeynote} = h.testApi;
+  h.document = {getElementById: () => null};
+  const item = {key:'A.01',text:'Web note',parentKey:'A'};
+  const apply = () => importPendingKeynote(item,'library',state.loadGeneration);
+  assert.throws(apply, /Refresh/);
+  state.payload.storageMode = 'file';
+  state.payload.keynotePath = 'notes.txt';
+  state.dirty = false;
+  assert.throws(() => importPendingKeynote(item,'other',state.loadGeneration), /Refresh/);
+  assert.throws(() => importPendingKeynote(item,'library',-1), /Refresh/);
+  assert.throws(() => importPendingKeynote(undefined,'library',state.loadGeneration), /withdrawn/);
+  state.remoteEditClaims['key:A.01'] = {};
+  assert.throws(apply,/edited/);
+  delete state.remoteEditClaims['key:A.01'];
+  apply();
+  assert.equal(state.entries.length,2);
+  assert.equal(state.entries[0].text,'Updated');
+  assert.equal(state.entries[1].text,'Web note');
+  assert.equal(state.dirty,true);
+  assert.equal(state.undoHistory.length,1);
+  assert.throws(apply,/already present/);
+  assert.equal(state.entries.length,2);
+  assert.equal(h.messages.some(msg => msg.type === 'save'),false);
+});
 
 function repairHarness() {
   const h = harness();

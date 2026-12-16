@@ -40,6 +40,10 @@ When the library fails to load, the status bar offers recovery actions. A missin
 
 Reconnect is also available on the setup page. Recovery actions remain available after failures and are hidden after the source loads successfully. Save/synchronize the RVT to persist the new keynote assignment.
 
+## Review web additions
+
+In Text File mode with a connected library and the Analytics workspace migration installed, choose **Review Web Notes**. Check the suggested parent, key, and description. **Import into editor** adds one unsaved row. Review and Save normally. Refresh after a conflict. A request clears only when the mirror contains the matching key, description, and parent. Editing an imported row before Save can leave the original request pending. Its author can withdraw it in Analytics. In Generic Annotation Only mode, additions are already saved in Supabase. Refresh to load them.
+
 ## Choosing Storage
 
 Open **Settings** at the top of the manager to choose **Text File** or **Generic Annotation Only** under **Storage Mode**, then click **Apply** beside the dropdown. Apply is disabled until you select a different mode. Closing Settings discards an unapplied choice. The popup also contains **Create Text File**, **Supabase Project URL**, and **Supabase Publishable Key**. During new-project setup, choose the keynote type on the setup page; the storage controls in Settings stay disabled. Edit the connection fields and click **Save Connection** to save them in your user settings and reload the library. Legacy anon keys remain supported. Closing Settings without saving leaves the connection unchanged. Projects with assigned keynote references default to Text File unless you have selected another mode. The mode choice is remembered in your local user settings and verified library association.
@@ -73,11 +77,7 @@ A Supabase connection is required to load, save, or place notes in Generic Annot
 
 ## Deployment (v1.3)
 
-Apply the migrations in this order before releasing this client: `supabase/keynote_manager.sql`, `supabase/keynote_annotation_library.sql`, then `supabase/keynote_library_identity.sql`. The identity migration adds UUID lookup, protected path aliases, active-file checks, and independent-library creation without replacing existing records. Run both `supabase/test_keynote_annotation_library.sql` and `supabase/test_keynote_library_identity.sql`; fixtures are rolled back.
-
-For existing installations, apply the updated annotation migration followed by the identity migration. Reapply the identity migration last whenever older migrations are rerun, because it updates shared snapshot APIs. File-to-annotation conversion changes the existing file library. An unreadable assigned file must be reconnected before conversion; conflicting project associations stop conversion without replacing either library.
-
-The previous draft `keynote_model_storage.sql` is superseded and must not be deployed. This implementation uses a separate identity-only schema and never reads or writes the draft's RVT note snapshots. The annotation migration removes its obsolete mirror APIs if they were installed, without deleting any stored library data.
+[FFE-KeynoteManager-Analytics](https://github.com/FFE-Inc/FFE-KeynoteManager-Analytics/tree/main/supabase) owns the Supabase migrations and database tests. Deploy the database changes from that repository before releasing this client. The library identity migration provides UUID lookup, file aliases, and independent library copies. Review Web Notes also requires the workspace migration. Updating pyRevit does not apply SQL.
 
 See `tests/keynote_annotation_acceptance.md` for Revit 2025/2026 checks.
 

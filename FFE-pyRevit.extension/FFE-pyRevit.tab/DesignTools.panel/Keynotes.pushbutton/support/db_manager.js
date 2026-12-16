@@ -441,6 +441,9 @@
   globalScope.ffeKeynoteDb = {
     configure: configure,
     ensureLibrary: ensureLibrary,
+    getPendingKeynotes: function (libraryId) {
+      return rpc("get_pending_keynotes", { p_library_id: libraryId }, { raw: true });
+    },
     getSnapshot: getSnapshot,
     getTemplate: getTemplate,
     saveAnnotationChanges: saveAnnotationChanges,

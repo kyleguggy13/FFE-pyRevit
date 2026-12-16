@@ -218,8 +218,7 @@ class KeynoteStorageTests(unittest.TestCase):
         self.assertEqual(['lookup', 'dialog', 'read-cloud', 'start', 'assign', 'sync', 'commit', 'mode:file'], events)
 
     def test_template_has_exact_divisions_and_no_notes(self):
-        migration = (ROOT / 'supabase/keynote_annotation_library.sql').read_text(encoding='utf-8')
-        content = migration.split('$template$')[1]
+        content = (ROOT / 'tests/fixtures/keynotes/ffe-divisions.txt').read_text(encoding='utf-8')
         rows, issues = self.api['parse_keynote_text'](content)
         self.assertEqual([], issues)
         self.assertEqual(21, len(rows))
@@ -727,7 +726,7 @@ class ProjectKeynoteSetupTests(unittest.TestCase):
         self.api['write_and_assign_keynote_file'] = assign
         self.api['build_keynote_payload'] = load
         self.api['save_storage_mode'] = lambda doc, mode: events.append('mode:' + mode)
-        template = (ROOT / 'supabase/keynote_annotation_library.sql').read_text(encoding='utf-8').split('$template$')[1]
+        template = (ROOT / 'tests/fixtures/keynotes/ffe-divisions.txt').read_text(encoding='utf-8')
         request['template'] = {'content': template}
         result = self.api['setup_keynote_storage'](object(), request)
         self.assertEqual('ready', result['status'])

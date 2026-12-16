@@ -614,6 +614,15 @@ h2 {
   box-shadow: 0 18px 40px rgba(4, 26, 51, 0.22);
 }
 
+#review-pending[hidden] { display: none; }
+#pending-list > div {
+  display: grid;
+  gap: 8px;
+  padding: 12px 0;
+  border-top: 1px solid var(--divider);
+  overflow-wrap: anywhere;
+}
+
 .settings-dialog::backdrop {
   background: rgba(4, 26, 51, 0.25);
 }
