@@ -732,40 +732,85 @@ h2 {
   min-width: 0;
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 12px;
-  padding: 8px 10px;
+  padding: 10px 12px;
   border-radius: var(--r-sm);
-  background: rgba(139, 42, 42, 0.09);
-  color: var(--ink-1);
-  box-shadow: inset 0 0 0 1px rgba(139, 42, 42, 0.22);
+  background: var(--negative);
+  color: var(--white);
+  box-shadow: 0 2px 6px rgba(139, 42, 42, 0.28);
 }
 
 .safe-mode-strip[hidden] {
   display: none;
 }
 
-.safe-mode-strip > div {
+.safe-mode-icon {
+  flex: 0 0 auto;
+}
+
+.safe-mode-copy {
+  flex: 1 1 auto;
   min-width: 0;
   display: flex;
-  align-items: center;
-  gap: 8px;
-  overflow: hidden;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+  row-gap: 2px;
 }
 
-.safe-mode-strip strong {
+.safe-mode-copy strong {
   flex: 0 0 auto;
-  color: var(--negative);
   font-size: var(--t-em-sm);
 }
 
-.safe-mode-strip span {
+.safe-mode-copy span {
   min-width: 0;
-  overflow: hidden;
-  color: var(--ink-2);
   font-size: var(--t-em-sm);
-  text-overflow: ellipsis;
+  line-height: 1.35;
+  opacity: 0.92;
+}
+
+.safe-mode-progress {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--white);
+  color: var(--negative);
+  font-size: var(--t-em-xs);
+  font-weight: var(--w-semibold);
   white-space: nowrap;
+}
+
+.safe-mode-progress[hidden] {
+  display: none;
+}
+
+.utility-button.safe-mode-button {
+  flex: 0 0 auto;
+  background: transparent;
+  color: var(--white);
+  font-weight: var(--w-semibold);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.85);
+}
+
+.utility-button.safe-mode-button:hover {
+  background: rgba(255, 255, 255, 0.14);
+  filter: none;
+}
+
+.utility-button.safe-mode-button:focus-visible {
+  outline-color: var(--white);
+}
+
+/* Blue panel unlock button, ringed in white so it reads on the red banner. */
+.save-button.safe-mode-unlock {
+  flex: 0 0 auto;
+  font-weight: var(--w-semibold);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.85);
+}
+
+.save-button.safe-mode-unlock:focus-visible {
+  outline-color: var(--white);
 }
 
 .action-row {
@@ -2057,11 +2102,24 @@ body.is-resizing-note-column * {
   height: calc(100vh - 28px);
   margin: 14px;
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto auto minmax(0, 1fr) auto;
   overflow: hidden;
   border-radius: var(--r-md);
   background: var(--page-3);
   box-shadow: 0 18px 40px rgba(4, 26, 51, 0.22);
+}
+
+.model-issues-toolbar {
+  min-width: 0;
+  display: grid;
+}
+
+.model-issues-toolbar:has(> :not([hidden])) {
+  padding: 10px 12px 0;
+}
+
+.model-issues-toolbar .model-resolution-button {
+  text-align: center;
 }
 
 .placed-keynotes-panel {
@@ -2249,6 +2307,40 @@ body.is-resizing-note-column * {
   opacity: 1;
 }
 
+.model-issue-item[data-resolved="true"] {
+  border-color: var(--count-chip);
+  background: var(--count-chip-background);
+}
+
+.model-issue-item[data-resolved="true"] > .validation-label {
+  color: var(--count-chip);
+}
+
+.model-issue-item[data-resolved="true"] > strong,
+.model-issue-item[data-resolved="true"] > .validation-detail {
+  opacity: 0.7;
+}
+
+.model-issue-item.is-highlighted {
+  animation: model-issue-highlight 1.6s ease-out;
+}
+
+@keyframes model-issue-highlight {
+  0%, 40% {
+    box-shadow: 0 0 0 3px var(--accent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(45, 82, 120, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .model-issue-item.is-highlighted {
+    animation: none;
+    box-shadow: 0 0 0 3px var(--accent);
+  }
+}
+
 .model-issue-resolution {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2334,11 +2426,30 @@ body.is-resizing-note-column * {
 
 .model-issues-footer {
   display: flex;
-  justify-content: end;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
   padding: 10px 12px;
   border-top: 1px solid var(--divider-soft);
   background: var(--page-3);
+}
+
+.model-issues-progress {
+  color: var(--ink-2);
+  font-size: var(--t-em-xs);
+  font-weight: var(--w-semibold);
+}
+
+.model-issues-progress[hidden] {
+  display: none;
+}
+
+.model-issues-footer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
 }
 
 .model-issues-footer .save-button:disabled {

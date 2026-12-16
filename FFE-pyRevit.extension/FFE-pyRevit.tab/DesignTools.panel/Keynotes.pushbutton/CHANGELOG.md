@@ -1,3 +1,9 @@
+### v1.9 - 12.16.2026
+- Safe Mode is easier to spot: a solid red banner shows the missing-key count and resolution progress, and Model Issues opens automatically once per scan.
+- Added `Use Family Type for all` to resolve every missing Generic Annotation key in one undoable step.
+- Model Issues marks resolved cards, shows `X of Y resolved`, and jumps to the next unresolved card.
+- Keynotes added from family types go into their `##.##` division automatically; other keys go into a new `DIVISION 00 NO DIVISION` for miscellaneous keynotes.
+
 ### v1.7 - 10.06.2026
 - Model-stored library UUIDs preserve associations across renames, moves, and storage conversions.
 - Text File to Generic Annotation Only conversion reuses the existing Supabase library.

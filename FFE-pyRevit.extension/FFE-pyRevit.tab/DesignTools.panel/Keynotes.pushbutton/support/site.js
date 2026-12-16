@@ -50,6 +50,8 @@
     placedKeynotesOpen: false,
     placedKeynoteFocusKey: "",
     reviewedModelHealthSignature: "",
+    safeModeAutoOpenedSignature: "",
+    modelIssueScrollTarget: "",
     modelIssueResolutions: {},
     remotePending: false,
     allowNextLoad: false,
@@ -333,31 +335,98 @@
     ].join("|");
   }
 
-  function inferParentKeyForMissingKey(key) {
-    var targetKey = trim(key);
-    var bestMatch = "";
+  // Division lookup for keynotes added from family types. Division rows are
+  // top-level entries keyed "12", "1", or "DIVISION 12".
+  function findDivisionForCode(code) {
+    var target = divisionCode(code);
+    return rootEntries().filter(function (entry) {
+      return divisionCode(normalizeChildKeyPrefix(entry.key)) === target;
+    })[0] || null;
+  }
 
-    state.entries.forEach(function (entry) {
-      var candidateKey = trim(entry.key);
-      if (
-        candidateKey &&
-        targetKey.indexOf(candidateKey + ".") === 0 &&
-        candidateKey.length > bestMatch.length
-      ) {
-        bestMatch = candidateKey;
-      }
+  // Keys in the standard ##.## pattern go straight into division ##.
+  function automaticDivisionForKey(key) {
+    var match = trim(key).match(/^(\d{2})\.\d{2}$/);
+    return match ? findDivisionForCode(match[1]) : null;
+  }
+
+  // Keynotes that match no division are collected in Division 00.
+  var MISC_DIVISION_KEY = "DIVISION 00";
+  var MISC_DIVISION_TEXT = "NO DIVISION";
+
+  function ensureMiscDivision() {
+    var division = findDivisionForCode("00");
+    if (!division) {
+      division = normalizeEntry({
+        id: makeLocalId(),
+        key: MISC_DIVISION_KEY,
+        text: MISC_DIVISION_TEXT,
+        parentKey: "",
+        sortOrder: state.entries.length,
+        lineNumber: null
+      }, state.entries.length);
+      state.entries.push(division);
+    }
+    return division;
+  }
+
+  // Remove a Division 00 this session created once nothing is left in it.
+  function pruneEmptyMiscDivision() {
+    var division = findDivisionForCode("00");
+    if (
+      !division ||
+      division.key !== MISC_DIVISION_KEY ||
+      state.baselineEntries.some(function (entry) { return entry.key === division.key; }) ||
+      state.entries.some(function (entry) { return trim(entry.parentKey) === division.key; })
+    ) {
+      return;
+    }
+    state.entries = state.entries.filter(function (entry) {
+      return entry.id !== division.id;
     });
-    return bestMatch;
+  }
+
+  function divisionKeyForFamilyTypeKeynote(key) {
+    var division = automaticDivisionForKey(key) || ensureMiscDivision();
+    return division.key;
+  }
+
+  function isResolvableMissingKeyIssue(issue) {
+    return Boolean(
+      issue &&
+      issue.resolution &&
+      issue.resolution.resolutionType === "missingGenericAnnotationKey"
+    );
+  }
+
+  function resolvableMissingKeyIssues() {
+    return currentModelHealth().issues.filter(isResolvableMissingKeyIssue);
+  }
+
+  function isModelIssueResolved(issue) {
+    return Boolean(state.modelIssueResolutions[modelIssueResolutionId(issue)]);
+  }
+
+  function unresolvedMissingKeyIssues() {
+    return resolvableMissingKeyIssues().filter(function (issue) {
+      return !isModelIssueResolved(issue);
+    });
   }
 
   function unresolvedModelIssueCount() {
-    return currentModelHealth().issues.filter(function (issue) {
-      return Boolean(
-        issue.resolution &&
-        issue.resolution.resolutionType === "missingGenericAnnotationKey" &&
-        !state.modelIssueResolutions[modelIssueResolutionId(issue)]
-      );
-    }).length;
+    return unresolvedMissingKeyIssues().length;
+  }
+
+  function nextUnresolvedModelIssue() {
+    return unresolvedMissingKeyIssues()[0] || null;
+  }
+
+  function modelIssueProgressText() {
+    var total = resolvableMissingKeyIssues().length;
+    if (!total) {
+      return "";
+    }
+    return formatNumber(total - unresolvedModelIssueCount()) + " of " + formatNumber(total) + " resolved";
   }
 
   function isModelSafeModeActive() {
@@ -375,8 +444,28 @@
     if (!health.safeModeRecommended) {
       return "";
     }
-    return "Review " + formatNumber(health.missingKeyCount) +
-      " missing placed keynote key(s) before editing or saving.";
+    var instances = health.missingPlacedCount
+      ? " (" + formatNumber(health.missingPlacedCount) + " placed instance(s))"
+      : "";
+    return formatNumber(health.missingKeyCount) + " placed keynote key(s)" + instances +
+      " are missing from the active keynote file. Resolve them before editing or saving.";
+  }
+
+  // Open Model Issues once per scan signature so closing the panel sticks
+  // until a new scan reports different results. The caller renders next.
+  function maybeAutoOpenSafeMode() {
+    var signature;
+    if (!isModelSafeModeActive() || projectSetupActive()) {
+      return;
+    }
+    signature = modelHealthSignature();
+    if (signature === state.safeModeAutoOpenedSignature) {
+      return;
+    }
+    state.safeModeAutoOpenedSignature = signature;
+    state.modelIssuesOpen = true;
+    state.placedKeynotesOpen = false;
+    queueScrollToNextUnresolvedModelIssue();
   }
 
   function blockForSafeMode(actionLabel) {
@@ -3309,20 +3398,7 @@
     }
 
     if (source === "familyType") {
-      if (!entry) {
-        entry = normalizeEntry({
-          id: makeLocalId(),
-          key: issue.key,
-          text: resolution.familyTypeText,
-          parentKey: inferParentKeyForMissingKey(issue.key),
-          sortOrder: state.entries.length,
-          lineNumber: null
-        }, state.entries.length);
-        state.entries.push(entry);
-      } else {
-        entry.text = text(resolution.familyTypeText);
-      }
-      replacementKey = "";
+      stageFamilyTypeResolution(issue);
     } else {
       replacementKey = trim(replacementKey);
       replacementEntry = entriesByKey()[replacementKey];
@@ -3336,26 +3412,102 @@
         state.entries = state.entries.filter(function (candidate) {
           return candidate.id !== entry.id;
         });
+        pruneEmptyMiscDivision();
       }
+      state.modelIssueResolutions[resolutionId] = {
+        issueKey: issue.key,
+        source: source,
+        resolutionType: resolution.resolutionType,
+        familyTypeName: resolution.familyTypeName,
+        familyTypeText: resolution.familyTypeText,
+        replacementKey: replacementKey
+      };
     }
 
-    state.modelIssueResolutions[resolutionId] = {
-      issueKey: issue.key,
-      source: source,
-      resolutionType: resolution.resolutionType,
-      familyTypeName: resolution.familyTypeName,
-      familyTypeText: resolution.familyTypeText,
-      replacementKey: replacementKey
-    };
     markDirty();
     syncLocalEditClaims();
     completeHistoryMutation("Resolve model issue", historyState);
+    entry = entriesByKey()[issue.key];
     setStatus({
       status: "warning",
       message: source === "familyType"
-        ? "Keynote " + issue.key + " will be added to the text file from the family type when saved."
+        ? "Keynote " + issue.key + " will be added" +
+          (entry && trim(entry.parentKey) ? " under division " + entry.parentKey : "") +
+          " from the family type when saved."
         : "Family keynote " + issue.key + " will be replaced by text-file keynote " + replacementKey + " when saved."
     });
+    if (isResolvableMissingKeyIssue(issue)) {
+      queueScrollToNextUnresolvedModelIssue();
+    }
+    renderAll();
+  }
+
+  // Stage a "Use Family Type" choice for a missing-key issue. State only: the
+  // caller owns history, dirty state, status, and rendering. New rows go under
+  // their ##.## division, or Division 00 when no division matches.
+  function stageFamilyTypeResolution(issue) {
+    var resolution = issue && issue.resolution;
+    var entry = issue && entriesByKey()[issue.key];
+
+    if (!resolution || (entry && isEntryRemotelyClaimed(entry))) {
+      return false;
+    }
+    if (!entry) {
+      entry = normalizeEntry({
+        id: makeLocalId(),
+        key: issue.key,
+        text: resolution.familyTypeText,
+        parentKey: divisionKeyForFamilyTypeKeynote(issue.key),
+        sortOrder: state.entries.length,
+        lineNumber: null
+      }, state.entries.length);
+      state.entries.push(entry);
+    } else {
+      entry.text = text(resolution.familyTypeText);
+    }
+    state.modelIssueResolutions[modelIssueResolutionId(issue)] = {
+      issueKey: issue.key,
+      source: "familyType",
+      resolutionType: resolution.resolutionType,
+      familyTypeName: resolution.familyTypeName,
+      familyTypeText: resolution.familyTypeText,
+      replacementKey: ""
+    };
+    return true;
+  }
+
+  function resolveAllMissingKeysFromFamilyType() {
+    var pending;
+    var historyState;
+    var resolvedCount = 0;
+    var skippedCount = 0;
+    var message;
+
+    if (state.storageBusy || state.saving) { return; }
+    pending = unresolvedMissingKeyIssues();
+    if (!pending.length) { return; }
+
+    historyState = beginHistoryMutation();
+    pending.forEach(function (issue) {
+      if (stageFamilyTypeResolution(issue)) {
+        resolvedCount += 1;
+      } else {
+        skippedCount += 1;
+      }
+    });
+
+    if (resolvedCount) {
+      markDirty();
+      syncLocalEditClaims();
+    }
+    completeHistoryMutation("Resolve model issues", historyState);
+
+    message = formatNumber(resolvedCount) + " keynote(s) will be added from family types when saved.";
+    if (skippedCount) {
+      message += " " + formatNumber(skippedCount) + " skipped because another user is editing them.";
+    }
+    setStatus({ status: "warning", message: message });
+    queueScrollToNextUnresolvedModelIssue();
     renderAll();
   }
 
@@ -3489,6 +3641,7 @@
     if (result.modelHealth) {
       state.modelHealth = normalizeModelHealth(result.modelHealth);
       state.sheetVisibleKeynotes = state.modelHealth.placedKeyMap;
+      maybeAutoOpenSafeMode();
     }
     if (result.status === "ready") {
       clearSyncIssueCode("modelIssueRepairFailed");
@@ -3574,6 +3727,17 @@
     var list = byId("model-issues-list");
     var listScrollTop = list ? list.scrollTop : 0;
     var acknowledge = byId("acknowledge-model-health");
+    var safeProgress = byId("safe-mode-progress");
+    var reviewButton = byId("review-model-issues");
+    var bannerUnlock = byId("safe-mode-unlock");
+    var footerProgress = byId("model-issues-progress");
+    var nextButton = byId("next-unresolved-issue");
+    var resolveAllButton = byId("resolve-all-family-types");
+    var unresolvedCount = unresolvedModelIssueCount();
+    var progressText = modelIssueProgressText();
+    var busy = Boolean(state.storageBusy || state.saving);
+    // Same condition that enables the panel's Reviewed - Unlock Editing button.
+    var canUnlock = isSafeMode && !unresolvedCount;
     var severity = isSafeMode ? "error" : (issueCount ? "warning" : "none");
 
     if (summary) {
@@ -3591,6 +3755,28 @@
     }
     if (safeMessage) {
       safeMessage.textContent = sourceText(modelSafeModeMessage());
+    }
+    if (safeProgress) {
+      safeProgress.textContent = progressText;
+      safeProgress.hidden = !progressText;
+    }
+    if (reviewButton) {
+      reviewButton.hidden = canUnlock;
+    }
+    if (bannerUnlock) {
+      bannerUnlock.hidden = !canUnlock;
+    }
+    if (footerProgress) {
+      footerProgress.textContent = progressText;
+      footerProgress.hidden = !progressText;
+    }
+    if (nextButton) {
+      nextButton.hidden = !unresolvedCount;
+    }
+    if (resolveAllButton) {
+      resolveAllButton.hidden = !unresolvedCount;
+      resolveAllButton.disabled = busy;
+      resolveAllButton.textContent = "Use Family Type for all (" + formatNumber(unresolvedCount) + ")";
     }
 
     if (overlay) {
@@ -3637,8 +3823,17 @@
           if (!canResolve) {
             item.type = "button";
           }
+          // Any card with resolution choices (errors and warnings) turns green
+          // once a choice is staged.
+          var resolvable = Boolean(issue.resolution);
+          var resolved = resolvable && isModelIssueResolved(issue);
+
           item.className = "model-issue-item";
           item.setAttribute("data-severity", issue.severity || "warning");
+          if (resolvable) {
+            item.setAttribute("data-resolution-id", modelIssueResolutionId(issue));
+            item.setAttribute("data-resolved", resolved ? "true" : "false");
+          }
           if (!canResolve) {
             item.disabled = !canJump;
             item.setAttribute(
@@ -3648,7 +3843,7 @@
           }
 
           label.className = "validation-label";
-          label.textContent = text(issue.severity || "warning").toUpperCase();
+          label.textContent = resolved ? "✓ RESOLVED" : text(issue.severity || "warning").toUpperCase();
           message.textContent = sourceText(issue.message || "");
           detail.className = "validation-detail";
           detail.textContent = sourceText(modelIssueDetail(issue));
@@ -3674,8 +3869,12 @@
       list.scrollTop = listScrollTop;
     }
 
+    if (state.modelIssueScrollTarget && state.modelIssuesOpen) {
+      scrollToModelIssueAfterRender(state.modelIssueScrollTarget);
+      state.modelIssueScrollTarget = "";
+    }
+
     if (acknowledge) {
-      var unresolvedCount = unresolvedModelIssueCount();
       acknowledge.disabled = !health.safeModeRecommended || (isSafeMode && unresolvedCount > 0);
       acknowledge.textContent = isSafeMode && unresolvedCount
         ? "Resolve " + formatNumber(unresolvedCount) + " missing keynote(s) to unlock"
@@ -3690,6 +3889,53 @@
     }
     renderModelHealth();
     syncSidebarState();
+  }
+
+  function queueScrollToNextUnresolvedModelIssue() {
+    var next = nextUnresolvedModelIssue();
+    state.modelIssueScrollTarget = next ? modelIssueResolutionId(next) : "";
+  }
+
+  function findModelIssueCard(resolutionId) {
+    var list = byId("model-issues-list");
+    var cards = list ? list.querySelectorAll("[data-resolution-id]") : [];
+    var index;
+    for (index = 0; index < cards.length; index += 1) {
+      if (cards[index].getAttribute("data-resolution-id") === resolutionId) {
+        return cards[index];
+      }
+    }
+    return null;
+  }
+
+  // renderModelHealth restores scrollTop after rebuilding the list, so scroll
+  // on the next frame to land on the requested card.
+  function scrollToModelIssueAfterRender(resolutionId) {
+    var schedule = globalScope.requestAnimationFrame || function (callback) {
+      return globalScope.setTimeout(callback, 0);
+    };
+    schedule(function () {
+      var card = findModelIssueCard(resolutionId);
+      if (!card) {
+        return;
+      }
+      if (card.scrollIntoView) {
+        card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+      card.classList.add("is-highlighted");
+      globalScope.setTimeout(function () {
+        card.classList.remove("is-highlighted");
+      }, 1600);
+    });
+  }
+
+  function showNextUnresolvedModelIssue() {
+    var next = nextUnresolvedModelIssue();
+    if (!next) {
+      setStatus({ status: "ready", message: "Every missing keynote has a resolution. Click Reviewed - Unlock Editing." });
+      return;
+    }
+    scrollToModelIssueAfterRender(modelIssueResolutionId(next));
   }
 
   function placedKeynoteLocation(placement) {
@@ -3825,11 +4071,14 @@
       });
       return;
     }
+    var pendingFixes = Object.keys(state.modelIssueResolutions).length;
     state.reviewedModelHealthSignature = modelHealthSignature();
     setModelIssuesOpen(false);
     setStatus({
       status: "ready",
-      message: "Model issues reviewed. Editing is unlocked for this scan."
+      message: pendingFixes
+        ? "Editing unlocked. Click Save to apply " + formatNumber(pendingFixes) + " model-issue fix(es)."
+        : "Model issues reviewed. Editing is unlocked for this scan."
     });
     renderAll();
   }
@@ -4280,6 +4529,7 @@
     if (state.modelHealth && Object.keys(state.modelHealth.placedKeyMap || {}).length) {
       state.sheetVisibleKeynotes = state.modelHealth.placedKeyMap;
     }
+    maybeAutoOpenSafeMode();
     renderAll();
   }
 
@@ -5483,6 +5733,7 @@
     rememberBaseline();
     resetHistory();
     setStatusFromPayload(state.payload);
+    maybeAutoOpenSafeMode();
     renderAll();
   }
 
@@ -6777,8 +7028,13 @@
       setModelIssuesOpen(!state.modelIssuesOpen);
     });
     bindClick("review-model-issues", function () {
+      queueScrollToNextUnresolvedModelIssue();
       setModelIssuesOpen(true);
     });
+    bindClick("resolve-all-family-types", function () {
+      resolveAllMissingKeysFromFamilyType();
+    });
+    bindClick("next-unresolved-issue", showNextUnresolvedModelIssue);
     bindClick("close-model-issues", function () {
       setModelIssuesOpen(false);
     });
@@ -6792,6 +7048,7 @@
       setPlacedKeynotesOpen(false);
     });
     bindClick("acknowledge-model-health", acknowledgeModelHealthReview);
+    bindClick("safe-mode-unlock", acknowledgeModelHealthReview);
     bindClick("close-validation-sidebar", function () {
       setWarningSidebarOpen(false);
     });

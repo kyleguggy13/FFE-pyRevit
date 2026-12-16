@@ -26,6 +26,8 @@ function harness(db = {}) {
       projectSetupActive: projectSetupActive, renderProjectSetup: renderProjectSetup,
       openProjectSetup: openProjectSetup, closeProjectSetup: closeProjectSetup,
       requestReconnectFile: requestReconnectFile, renderKeynoteRecovery: renderKeynoteRecovery,
+      applyModelIssueResolution: applyModelIssueResolution,
+      resolveAllMissingKeysFromFamilyType: resolveAllMissingKeysFromFamilyType,
       useSetupLoadBoundary: function () {
         loadData = function (payload) { globalScope.loadedPayload = payload; state.payload = payload; };
       },
@@ -900,4 +902,140 @@ test('canceling discard before reconnection preserves edits and never opens a pi
   assert.equal(h.messages.length, 0);
   assert.equal(h.testApi.state.dirty, true);
   assert.equal(h.testApi.state.storageBusy, false);
+});
+
+function familyTypeHarness(entries, keys) {
+  const h = harness();
+  const { state, normalizeModelHealth } = h.testApi;
+  h.document = { getElementById: () => null, activeElement: null };
+  state.entries = entries.map(entry => Object.assign({}, entry));
+  state.baselineEntries = entries;
+  state.dirty = false;
+  state.modelHealth = normalizeModelHealth({
+    safeModeRecommended: true,
+    issues: keys.map(key => ({
+      severity: 'error', code: 'placedKeyMissingFromLibrary', key,
+      resolution: { resolutionType: 'missingGenericAnnotationKey', familyTypeName: 'Type ' + key, familyTypeText: 'Text ' + key }
+    }))
+  });
+  return h;
+}
+
+const divisionRows = [
+  { id: 'd08', key: '08', text: 'Openings', parentKey: '' },
+  { id: 'd12', key: 'DIVISION 12', text: 'Furnishings', parentKey: '' }
+];
+
+const rowsOf = (state, from) => state.entries.slice(from).map(entry => [entry.key, entry.parentKey, entry.text]);
+
+test('Use Family Type files ##.## keys under the matching division', () => {
+  const h = familyTypeHarness(divisionRows, ['12.05', '08.10']);
+  const { state, applyModelIssueResolution } = h.testApi;
+
+  applyModelIssueResolution(state.modelHealth.issues[0], 'familyType');
+  applyModelIssueResolution(state.modelHealth.issues[1], 'familyType');
+
+  assert.deepEqual(rowsOf(state, 2), [['12.05', 'DIVISION 12', 'Text 12.05'], ['08.10', '08', 'Text 08.10']]);
+});
+
+test('Use Family Type puts unmatched keys in one new DIVISION 00 NO DIVISION', () => {
+  const h = familyTypeHarness(divisionRows, ['A-101', '99.01', '12.05.01']);
+  const { state, applyModelIssueResolution } = h.testApi;
+
+  state.modelHealth.issues.forEach(issue => applyModelIssueResolution(issue, 'familyType'));
+
+  assert.deepEqual(rowsOf(state, 2), [
+    ['DIVISION 00', '', 'NO DIVISION'],
+    ['A-101', 'DIVISION 00', 'Text A-101'],
+    ['99.01', 'DIVISION 00', 'Text 99.01'],
+    ['12.05.01', 'DIVISION 00', 'Text 12.05.01']
+  ]);
+});
+
+test('an existing Division 00 is reused instead of creating another', () => {
+  const h = familyTypeHarness(divisionRows.concat([{ id: 'd00', key: '00', text: 'Misc', parentKey: '' }]), ['LEGACY']);
+  const { state, applyModelIssueResolution } = h.testApi;
+
+  applyModelIssueResolution(state.modelHealth.issues[0], 'familyType');
+
+  assert.deepEqual(rowsOf(state, 3), [['LEGACY', '00', 'Text LEGACY']]);
+});
+
+test('switching to a text-file replacement removes the Division 00 it created', () => {
+  const h = familyTypeHarness(divisionRows, ['LEGACY']);
+  const { state, applyModelIssueResolution } = h.testApi;
+  const issue = state.modelHealth.issues[0];
+
+  applyModelIssueResolution(issue, 'familyType');
+  assert.equal(state.entries.length, 4);
+  applyModelIssueResolution(issue, 'textFile', '08');
+
+  assert.deepEqual(state.entries.map(entry => entry.key), ['08', 'DIVISION 12']);
+});
+
+test('Use Family Type for all files every key and is one undo step', () => {
+  const h = familyTypeHarness(divisionRows, ['12.05', 'A-101', 'LEGACY']);
+  const { state, resolveAllMissingKeysFromFamilyType } = h.testApi;
+
+  resolveAllMissingKeysFromFamilyType();
+
+  assert.deepEqual(rowsOf(state, 2).map(row => row.slice(0, 2)), [
+    ['12.05', 'DIVISION 12'], ['DIVISION 00', ''], ['A-101', 'DIVISION 00'], ['LEGACY', 'DIVISION 00']
+  ]);
+  assert.equal(Object.keys(state.modelIssueResolutions).length, 3);
+  assert.equal(state.undoHistory.length, 1);
+});
+
+test('resolved warning cards render green like resolved errors', () => {
+  const h = repairHarness();
+  const { state, normalizeModelHealth, applyModelIssueResolution, renderModelHealth } = h.testApi;
+  h.document.activeElement = null;
+  state.entries = [{ id: 'note', key: '12.05', text: 'File text', parentKey: '' }];
+  state.baselineEntries = state.entries.map(entry => Object.assign({}, entry));
+  state.modelHealth = normalizeModelHealth({ issues: [{
+    severity: 'warning', code: 'genericAnnotationTextMismatch', key: '12.05',
+    resolution: { resolutionType: 'genericAnnotationTextMismatch', familyTypeName: 'Type 12.05',
+      familyTypeText: 'Family text', fileText: 'File text' }
+  }] });
+
+  const card = () => h.list.children.find(child => child.className === 'model-issue-item');
+  renderModelHealth();
+  assert.equal(card().attributes['data-resolved'], 'false');
+  assert.equal(card().children[0].textContent, 'WARNING');
+
+  applyModelIssueResolution(state.modelHealth.issues[0], 'textFile');
+  renderModelHealth();
+  assert.equal(card().attributes['data-severity'], 'warning');
+  assert.equal(card().attributes['data-resolved'], 'true');
+  assert.equal(card().children[0].textContent, '✓ RESOLVED');
+});
+
+test('Safe Mode banner swaps Resolve Issues for Reviewed - Unlock Editing once every missing key is resolved', () => {
+  const h = repairHarness();
+  const { state, normalizeModelHealth, applyModelIssueResolution, renderModelHealth } = h.testApi;
+  const elements = {
+    'model-issues-list': h.list,
+    'review-model-issues': { hidden: false },
+    'safe-mode-unlock': { hidden: true },
+    'acknowledge-model-health': { disabled: false, textContent: '' }
+  };
+  h.document.getElementById = id => elements[id] || null;
+  h.document.activeElement = null;
+  state.entries = [{ id: 'd12', key: 'DIVISION 12', text: 'Furnishings', parentKey: '' }];
+  state.baselineEntries = state.entries.map(entry => Object.assign({}, entry));
+  state.modelHealth = normalizeModelHealth({ safeModeRecommended: true, signature: 'scan-1', issues: [{
+    severity: 'error', code: 'placedKeyMissingFromLibrary', key: '12.05',
+    resolution: { resolutionType: 'missingGenericAnnotationKey', familyTypeName: 'Type 12.05', familyTypeText: 'Chair' }
+  }] });
+
+  renderModelHealth();
+  assert.equal(elements['review-model-issues'].hidden, false);
+  assert.equal(elements['safe-mode-unlock'].hidden, true);
+  assert.equal(elements['acknowledge-model-health'].disabled, true);
+
+  applyModelIssueResolution(state.modelHealth.issues[0], 'familyType');
+  renderModelHealth();
+  assert.equal(elements['acknowledge-model-health'].disabled, false);
+  assert.equal(elements['review-model-issues'].hidden, true);
+  assert.equal(elements['safe-mode-unlock'].hidden, false);
 });

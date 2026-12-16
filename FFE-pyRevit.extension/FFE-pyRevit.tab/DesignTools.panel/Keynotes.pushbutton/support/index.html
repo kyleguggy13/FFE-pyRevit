@@ -215,12 +215,17 @@
         <button id="sync-annotation-family" class="utility-button" type="button" title="Sync matching Revit keynote types with the saved Supabase library" hidden>Update Family Types</button>
       </section>
 
-      <section id="safe-mode-strip" class="safe-mode-strip" hidden>
-        <div>
-          <strong>Safe Mode</strong>
+      <section id="safe-mode-strip" class="safe-mode-strip" role="alert" hidden>
+        <svg class="safe-mode-icon" viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" focusable="false">
+          <path fill="currentColor" d="M8 1a3.5 3.5 0 0 0-3.5 3.5V7H4a1.5 1.5 0 0 0-1.5 1.5v5A1.5 1.5 0 0 0 4 15h8a1.5 1.5 0 0 0 1.5-1.5v-5A1.5 1.5 0 0 0 12 7h-.5V4.5A3.5 3.5 0 0 0 8 1Zm2 6H6V4.5a2 2 0 1 1 4 0V7Z"/>
+        </svg>
+        <div class="safe-mode-copy">
+          <strong>Safe Mode &mdash; editing locked</strong>
           <span id="safe-mode-message">Review model issues before editing this keynote file.</span>
         </div>
-        <button id="review-model-issues" class="utility-button" type="button">Review Model Issues</button>
+        <span id="safe-mode-progress" class="safe-mode-progress" hidden></span>
+        <button id="review-model-issues" class="utility-button safe-mode-button" type="button">Resolve Issues</button>
+        <button id="safe-mode-unlock" class="save-button safe-mode-unlock" type="button" hidden>Reviewed - Unlock Editing</button>
       </section>
 
       <main class="workspace">
@@ -561,13 +566,26 @@
             </button>
           </div>
           <div id="model-health-stats" class="model-health-stats"></div>
+          <div class="model-issues-toolbar">
+            <button
+              id="resolve-all-family-types"
+              class="model-resolution-button"
+              type="button"
+              title="Add every unresolved missing keynote to the library using its Generic Annotation family type text."
+              hidden
+            >Use Family Type for all</button>
+          </div>
           <div id="model-issues-list" class="model-issues-list">
             <div class="empty-state">No model issues.</div>
           </div>
           <div class="model-issues-footer">
-            <button id="acknowledge-model-health" class="save-button" type="button">
-              Reviewed - Unlock Editing
-            </button>
+            <span id="model-issues-progress" class="model-issues-progress" aria-live="polite" hidden></span>
+            <div class="model-issues-footer-actions">
+              <button id="next-unresolved-issue" class="utility-button" type="button" hidden>Next unresolved</button>
+              <button id="acknowledge-model-health" class="save-button" type="button">
+                Reviewed - Unlock Editing
+              </button>
+            </div>
           </div>
         </aside>
       </div>

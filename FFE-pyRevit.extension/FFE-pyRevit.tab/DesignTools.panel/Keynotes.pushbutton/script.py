@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 __title__ = "FFE-Keynotes"
-__version__ = "v1.8"
+__version__ = "v1.9"
 __persistentengine__ = True
 __min_revit_ver__ = 2024
-__doc__ = """Version = v1.8
-Date    = 10.15.2026
+__doc__ = """Version = v1.9
+Date    = 12.16.2026
 __________________________________________________________________
 Description:
 Persistent WebView2 keynote manager for an external text file or a Generic Annotation
@@ -17,6 +17,7 @@ How-To:
 - Choose Generic Annotation Only mode for Generic Annotation keynotes without a text file.
 __________________________________________________________________
 Last update:
+- [12.16.2026] - v1.9 Clearer Safe Mode banner, auto-open Model Issues, bulk Use Family Type, and resolution progress.
 - [10.15.2026] - v1.8 Select compatible WebView2 assemblies for Revit 2024 and pyRevit 7.
 - [10.06.2026] - v1.7 Model-stored library UUIDs preserve associations across renames, moves, and storage conversions.
 - [10.06.2026] - v1.6 Text File to Generic Annotation Only conversion reuses the existing Supabase library.
