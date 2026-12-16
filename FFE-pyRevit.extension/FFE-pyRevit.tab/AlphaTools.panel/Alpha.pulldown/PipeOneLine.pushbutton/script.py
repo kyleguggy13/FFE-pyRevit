@@ -65,6 +65,7 @@ from Autodesk.Revit.UI import ExternalEvent, IExternalEventHandler
 from Autodesk.Revit.UI.Selection import ISelectionFilter, ObjectType
 
 from pyrevit import forms, revit, script
+from ffe_webview2 import load_webview2_types
 
 
 # ____________________________________________________________________ CONSTANTS
@@ -254,32 +255,6 @@ def get_flow_label(element, mep_system):
     if not flow_text:
         return ""
     return flow_text
-
-
-def get_revit_install_dir():
-    try:
-        revit_app = __revit__.Application  # noqa: F821 - pyRevit host
-    except:
-        revit_app = None
-    try:
-        version = safe_str(revit_app.VersionNumber) or "2026"
-    except:
-        version = "2026"
-    return os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Autodesk", "Revit {0}".format(version))
-
-
-def load_webview2_types():
-    revit_dir = get_revit_install_dir()
-    dll_paths = [
-        os.path.join(revit_dir, "Microsoft.Web.WebView2.Core.dll"),
-        os.path.join(revit_dir, "Microsoft.Web.WebView2.Wpf.dll"),
-    ]
-    for dll_path in dll_paths:
-        if not os.path.exists(dll_path):
-            raise Exception("WebView2 assembly was not found: {0}".format(dll_path))
-        clr.AddReferenceToFileAndPath(dll_path)
-    from Microsoft.Web.WebView2.Wpf import CoreWebView2CreationProperties, WebView2
-    return WebView2, CoreWebView2CreationProperties
 
 
 def ensure_dir(path):

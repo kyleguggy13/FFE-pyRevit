@@ -39,6 +39,7 @@ from System.Windows import ResizeMode, Thickness, Visibility, Window, WindowStar
 from System.Windows.Controls import Grid, TextBlock
 
 from pyrevit import forms, revit, script
+from ffe_webview2 import load_webview2_types
 
 
 # ____________________________________________________________________ VARIABLES
@@ -149,50 +150,6 @@ def get_log_file_path(username):
 
 def get_generated_at():
     return time.strftime("%Y-%m-%d %H:%M:%S")
-
-
-def get_revit_install_dir():
-    try:
-        app_path = revit_app.ApplicationPath
-        if app_path and os.path.exists(app_path):
-            return os.path.dirname(app_path)
-    except:
-        pass
-
-    try:
-        version = safe_str(revit_app.VersionNumber) or "2026"
-    except:
-        version = "2026"
-
-    return os.path.join(
-        os.environ.get("ProgramFiles", r"C:\Program Files"),
-        "Autodesk",
-        "Revit {0}".format(version)
-    )
-
-
-def load_webview2_types():
-    """Load Revit's bundled WebView2 assemblies and return the WPF control types."""
-    revit_dir = get_revit_install_dir()
-    dll_paths = [
-        os.path.join(revit_dir, "Microsoft.Web.WebView2.Core.dll"),
-        os.path.join(revit_dir, "Microsoft.Web.WebView2.Wpf.dll"),
-    ]
-
-    for dll_path in dll_paths:
-        if not os.path.exists(dll_path):
-            raise Exception("WebView2 assembly was not found: {0}".format(dll_path))
-        try:
-            clr.AddReferenceToFileAndPath(dll_path)
-        except AttributeError:
-            clr.AddReference(dll_path)
-
-    path_parts = os.environ.get("PATH", "").split(os.pathsep)
-    if revit_dir not in path_parts:
-        os.environ["PATH"] = revit_dir + os.pathsep + os.environ.get("PATH", "")
-
-    from Microsoft.Web.WebView2.Wpf import CoreWebView2CreationProperties, WebView2
-    return WebView2, CoreWebView2CreationProperties
 
 
 def make_file_uri(path):

@@ -61,10 +61,10 @@ from Autodesk.Revit.UI import ExternalEvent, IExternalEventHandler
 
 # ____________________________________________________________________ IMPORTS (PYREVIT)
 from pyrevit import forms, script
+from ffe_webview2 import load_webview2_types
 
 
 # ____________________________________________________________________ VARIABLES
-revit_app = __revit__.Application
 uidoc = __revit__.ActiveUIDocument
 doc = uidoc.Document
 
@@ -146,41 +146,6 @@ def parse_bool_maybe(value):
         return value != 0
 
     return safe_str(value).strip().lower() in ["1", "true", "yes", "on"]
-
-
-def get_revit_install_dir():
-    try:
-        app_path = revit_app.ApplicationPath
-        if app_path:
-            return os.path.dirname(app_path)
-    except:
-        pass
-
-    version = safe_str(getattr(revit_app, "VersionNumber", "2026")) or "2026"
-    return os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Autodesk", "Revit {0}".format(version))
-
-
-def load_webview2_types():
-    revit_dir = get_revit_install_dir()
-    dll_paths = [
-        os.path.join(revit_dir, "Microsoft.Web.WebView2.Core.dll"),
-        os.path.join(revit_dir, "Microsoft.Web.WebView2.Wpf.dll"),
-    ]
-
-    for dll_path in dll_paths:
-        if not os.path.exists(dll_path):
-            raise Exception("WebView2 assembly was not found: {0}".format(dll_path))
-        try:
-            clr.AddReferenceToFileAndPath(dll_path)
-        except AttributeError:
-            clr.AddReference(dll_path)
-
-    path_parts = os.environ.get("PATH", "").split(os.pathsep)
-    if revit_dir not in path_parts:
-        os.environ["PATH"] = revit_dir + os.pathsep + os.environ.get("PATH", "")
-
-    from Microsoft.Web.WebView2.Wpf import CoreWebView2CreationProperties, WebView2
-    return WebView2, CoreWebView2CreationProperties
 
 
 def get_webview_user_data_folder():

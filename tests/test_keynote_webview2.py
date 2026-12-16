@@ -1,4 +1,4 @@
-"""Exercise Keynotes' real loader with fake CLR/file boundaries, without starting Revit.
+"""Exercise the shared WebView2 loader with fake CLR and file boundaries.
 
 Verify selection before loading, dependency binding after loading, and diagnostics.
 The live Revit 2024/2025/2026 checks are in keynote_annotation_acceptance.md.
@@ -10,14 +10,17 @@ import types
 import unittest
 
 
-SCRIPT = (pathlib.Path(__file__).resolve().parents[1]
-          / 'FFE-pyRevit.extension/FFE-pyRevit.tab/DesignTools.panel/Keynotes.pushbutton/script.py')
+EXTENSION = pathlib.Path(__file__).resolve().parents[1] / 'FFE-pyRevit.extension'
+LOADER = EXTENSION / 'lib/ffe_webview2.py'
+SCRIPT = EXTENSION / 'FFE-pyRevit.tab/DesignTools.panel/Keynotes.pushbutton/script.py'
 CORE = 'Microsoft.Web.WebView2.Core'
 WPF = 'Microsoft.Web.WebView2.Wpf'
 OLD = '1.0.1343.22'
 NEW = '1.0.4129.50'
 PYREVIT = r'C:\pyRevit\bin\netfx'
 REVIT = r'C:\Autodesk\Revit 2024'
+REVIT_2026 = r'C:\Program Files\Autodesk\Revit 2026'
+REVIT_2026_SDK = '1.0.2478.35'
 
 
 class Identity:
@@ -47,7 +50,8 @@ class FakeAssembly:
         if name.endswith('.WebView2'):
             def get_property(property_name):
                 assert property_name == 'CoreWebView2'
-                core = self.bound_core or next(a for a in self.host.loaded if a.GetName().Name == CORE)
+                core = self.bound_core or next(a for a in self.host.loaded
+                                               if a.GetName().FullName == self.reference.FullName)
                 return types.SimpleNamespace(PropertyType=types.SimpleNamespace(Assembly=core))
             return types.SimpleNamespace(python_type=self.webview_python_type, GetProperty=get_property)
         assert name.endswith('.CoreWebView2CreationProperties')
@@ -82,11 +86,11 @@ class LoaderHost:
         return assembly
 
 
-class KeynoteWebView2Tests(unittest.TestCase):
+class WebView2TestCase(unittest.TestCase):
     def setUp(self):
         self.host = LoaderHost()
         self.environ = {'PATH': r'C:\Windows'}
-        tree = ast.parse(SCRIPT.read_text(encoding='utf-8'))
+        tree = ast.parse(LOADER.read_text(encoding='utf-8'))
         definitions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
         self.api = {
             'os': types.SimpleNamespace(
@@ -101,12 +105,14 @@ class KeynoteWebView2Tests(unittest.TestCase):
             'clr': types.SimpleNamespace(GetPythonType=lambda reflected: reflected.python_type),
             'BIN_DIR': PYREVIT,
         }
-        exec(compile(ast.Module(body=definitions, type_ignores=[]), str(SCRIPT), 'exec'), self.api)
+        exec(compile(ast.Module(body=definitions, type_ignores=[]), str(LOADER), 'exec'), self.api)
         self.api['get_revit_install_dir'] = lambda: REVIT
 
     def load(self):
         return self.api['load_webview2_types']()
 
+
+class WebView2Tests(WebView2TestCase):
     def test_prefers_pyrevit_pair_and_preserves_constructor_interface(self):
         core, wpf = self.host.add_pair(PYREVIT, NEW)
         self.host.add_pair(REVIT, OLD)
@@ -129,10 +135,8 @@ class KeynoteWebView2Tests(unittest.TestCase):
         self.assertEqual([], self.host.inspections)
 
     def test_reuses_revit_2026_pair_loaded_in_two_contexts_with_pyrevit_winforms(self):
-        revit = r'C:\Program Files\Autodesk\Revit 2026'
-        sdk = '1.0.2478.35'
-        core, wpf = self.host.add_pair(revit, sdk)
-        other_core, other_wpf = self.host.add_pair(revit, sdk)
+        core, wpf = self.host.add_pair(REVIT_2026, REVIT_2026_SDK)
+        other_core, other_wpf = self.host.add_pair(REVIT_2026, REVIT_2026_SDK)
         other_core.Location = other_core.Location.swapcase()
         winforms = self.host.add('Microsoft.Web.WebView2.WinForms', PYREVIT, NEW)
         wpf.bound_core = core
@@ -142,7 +146,37 @@ class KeynoteWebView2Tests(unittest.TestCase):
         self.assertEqual((wpf.webview_python_type, wpf.creation_python_type), self.load())
         self.assertEqual([], self.host.loads)
         self.assertEqual([], self.host.inspections)
-        self.assertTrue(self.environ['PATH'].startswith(revit + ';'))
+        self.assertTrue(self.environ['PATH'].startswith(REVIT_2026 + ';'))
+
+    def test_revit_2026_and_pyrevit_wpf_pairs_can_coexist(self):
+        revit_core, revit_wpf = self.host.add_pair(REVIT_2026, REVIT_2026_SDK)
+        isolated_dir = ntpath.join(PYREVIT, 'isolated')
+        pyrevit_core, pyrevit_wpf = self.host.add_pair(isolated_dir, NEW)
+        self.host.loaded.extend([revit_wpf, revit_core, pyrevit_core, pyrevit_wpf])
+
+        self.assertEqual((pyrevit_wpf.webview_python_type, pyrevit_wpf.creation_python_type), self.load())
+        self.assertEqual([], self.host.loads)
+        self.assertEqual([], self.host.inspections)
+        self.assertTrue(self.environ['PATH'].startswith(isolated_dir + ';'))
+
+    def test_uses_revit_pair_when_pyrevit_wpf_binds_to_a_different_sdk(self):
+        revit_core, revit_wpf = self.host.add_pair(REVIT_2026, REVIT_2026_SDK)
+        pyrevit_core, pyrevit_wpf = self.host.add_pair(PYREVIT, NEW)
+        pyrevit_wpf.bound_core = revit_core
+        self.host.loaded.extend([pyrevit_core, revit_wpf, pyrevit_wpf, revit_core])
+
+        self.assertEqual((revit_wpf.webview_python_type, revit_wpf.creation_python_type), self.load())
+        self.assertEqual([], self.host.loads)
+        self.assertEqual([], self.host.inspections)
+        self.assertTrue(self.environ['PATH'].startswith(REVIT_2026 + ';'))
+
+    def test_uses_revit_pair_when_only_pyrevit_core_is_also_loaded(self):
+        revit_core, revit_wpf = self.host.add_pair(REVIT_2026, REVIT_2026_SDK)
+        pyrevit_core, _ = self.host.add_pair(PYREVIT, NEW)
+        self.host.loaded.extend([pyrevit_core, revit_wpf, revit_core])
+
+        self.assertEqual(revit_wpf.webview_python_type, self.load()[0])
+        self.assertEqual([], self.host.loads)
 
     def test_tries_another_wpf_context_when_the_first_binds_to_an_incompatible_core(self):
         core, wpf = self.host.add_pair(REVIT, OLD)
@@ -262,12 +296,13 @@ class KeynoteWebView2Tests(unittest.TestCase):
         with self.assertRaisesRegex(Exception, 'different WebView2 WPF assembly than selected'):
             self.load()
 
-    def test_multiple_loaded_core_locations_are_rejected(self):
-        self.host.loaded.extend(self.host.add(CORE, directory, NEW)
-                                for directory in (PYREVIT, REVIT))
-        with self.assertRaisesRegex(Exception, 'Multiple WebView2'):
-            self.load()
-        self.assertEqual([], self.host.loads)
+    def test_selects_matching_wpf_when_cores_from_two_sdks_are_loaded(self):
+        revit_core, revit_wpf = self.host.add_pair(REVIT_2026, REVIT_2026_SDK)
+        pyrevit_core = self.host.add(CORE, PYREVIT, NEW)
+        self.host.loaded.extend([pyrevit_core, revit_core])
+
+        self.assertEqual(revit_wpf.webview_python_type, self.load()[0])
+        self.assertEqual([revit_wpf.Location], self.host.loads)
 
     def test_pythonnet_returns_callable_constructors_from_selected_types(self):
         _, wpf = self.host.add_pair(PYREVIT, NEW)

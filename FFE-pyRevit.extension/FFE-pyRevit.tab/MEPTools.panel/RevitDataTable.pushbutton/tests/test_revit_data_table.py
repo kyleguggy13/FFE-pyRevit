@@ -1020,11 +1020,8 @@ class HostSafetyTests(unittest.TestCase):
         self.assertEqual([], self.api['_DATA_TABLE_WINDOWS'])
 
 
-class DataTableWebView2Tests(loader_fixture.KeynoteWebView2Tests):
-    """Run the shared compatibility scenarios against this button's loader."""
-    def setUp(self):
-        with mock.patch.object(loader_fixture, 'SCRIPT', LIBRARY / 'ffe_webview2.py'):
-            super().setUp()
+class DataTableWebView2Tests(loader_fixture.WebView2TestCase):
+    """Verify that Data Table displays diagnostics from the shared loader."""
 
     def test_async_failure_includes_versions_paths_and_original_exception(self):
         coreAssembly, wpf = self.host.add_pair(loader_fixture.PYREVIT, loader_fixture.NEW)
