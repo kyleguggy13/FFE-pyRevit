@@ -5635,20 +5635,9 @@
 
   function normalizeChildKeyPrefix(parentKey) {
     var value = trim(parentKey);
-    var number;
+    var division = value.match(/^DIVISION\s+(\d+)$/i);
 
-    if (!value) {
-      return "NEW";
-    }
-
-    if (/^\d+$/.test(value)) {
-      number = Number(value);
-      if (!isNaN(number)) {
-        return String(number);
-      }
-    }
-
-    return value;
+    return division ? divisionCode(division[1]) : (value || "NEW");
   }
 
   function padNumber(value, width) {

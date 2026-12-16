@@ -11,6 +11,7 @@ function harness(db = {}) {
   vm.createContext(context);
   const hooks = `
     globalScope.testApi = { state: state, saveData: saveData, importPendingKeynote: importPendingKeynote, setPlacementMode: setPlacementMode,
+      addNoteInSequence: addNoteInSequence,
       attachSupabaseLibrary: attachSupabaseLibrary, processRemoteEntryChange: processRemoteEntryChange,
       ensureLibraryBeforeAnalyticsSync: ensureLibraryBeforeAnalyticsSync,
       subscribeToLibrary: subscribeToLibrary,
@@ -57,6 +58,38 @@ function harness(db = {}) {
   state.dirty = true;
   return context;
 }
+
+test('adding notes to an empty division starts at its two-digit number and continues in sequence', () => {
+  for (const [divisionKey, code] of [['DIVISION 08', '08'], ['DIVISION 22', '22'], ['08', '08']]) {
+    const h = harness();
+    const { state, addNoteInSequence } = h.testApi;
+    h.document = { getElementById: () => null };
+    state.entries = [{ id: 'division', key: divisionKey, text: 'Division', parentKey: '' }];
+    state.selectedDivisionId = 'division';
+
+    addNoteInSequence();
+    addNoteInSequence();
+
+    assert.deepEqual(state.entries.slice(1).map(entry => [entry.key, entry.parentKey]),
+      [[code + '.01', divisionKey], [code + '.02', divisionKey]]);
+  }
+});
+
+test('adding a note continues an existing numbering style and skips a reserved key', () => {
+  const h = harness();
+  const { state, addNoteInSequence } = h.testApi;
+  h.document = { getElementById: () => null };
+  state.entries = [
+    { id: 'division', key: 'DIVISION 08', text: 'Openings', parentKey: '' },
+    { id: 'note', key: '8.007', text: 'Existing keynote', parentKey: 'DIVISION 08' }
+  ];
+  state.selectedDivisionId = 'division';
+  state.remoteEditClaims['key:8.008'] = {};
+
+  addNoteInSequence();
+
+  assert.equal(state.entries[2].key, '8.009');
+});
 
 test('web additions require the same connected file and stage one undoable edit before Save', () => {
   const h = harness();
