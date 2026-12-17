@@ -1,22 +1,25 @@
 # -*- coding: utf-8 -*-
 __title__     = "Ductulator"
-__version__   = "Version = v1.0"
+__version__   = "Version = v1.1"
 __persistentengine__ = True
-__doc__       = """Version = v1.0
-Date    = 05.11.2026
+__doc__       = """Version = v1.1
+Date    = 12.17.2026
 ______________________________________________________________
 Description:
 -> Opens the local ductulator web app inside Revit, prefilled from
-   a selected duct, and applies same-shape size changes back to Revit.
+   a selected duct, and applies size and shape changes back to Revit.
 ______________________________________________________________
 How-to:
--> Pick one rigid duct, generate/select a size, then Apply to Revit.
+-> Pick one rigid duct, choose or type a size, then Apply to Revit.
+-> To change shape, also choose the duct type to use.
 ______________________________________________________________
 Last update:
 - [07.08.2025] - v0.1 BETA RELEASE
 - [05.07.2026] - v0.2 WEBVIEW2 REVIT MVP
 - [05.11.2026] - v0.3 ENABLED OPENING WITHOUT SELECTION, BETTER ERROR HANDLING, LOGGING, AND CODE REFACTORING
 - [05.11.2026] - v1.0 FINALIZED MVP RELEASE
+- [12.17.2026] - v1.1 COMBINED CALCULATOR AND DUCTULATOR INTO ONE WORKSPACE
+- [12.17.2026] - v1.1 ADDED CHANGING DUCTS BETWEEN ROUND AND RECTANGULAR
 ______________________________________________________________
 Author: Kyle Guggenheim"""
 
@@ -41,11 +44,15 @@ from System.Windows.Controls import Grid, TextBlock
 from Autodesk.Revit.DB import (
     BuiltInCategory,
     BuiltInParameter,
+    ConnectorProfileType,
     ElementId,
+    FilteredElementCollector,
     Transaction,
+    TransactionStatus,
     UnitTypeId,
     UnitUtils,
 )
+from Autodesk.Revit.DB.Mechanical import DuctType
 from Autodesk.Revit.Exceptions import OperationCanceledException
 from Autodesk.Revit.UI import ExternalEvent, IExternalEventHandler
 from Autodesk.Revit.UI.Selection import ISelectionFilter, ObjectType
@@ -105,7 +112,17 @@ def get_element_id_value(element):
 
 
 def json_dumps(value):
-    return json.dumps(value, ensure_ascii=True)
+    """Serialize to ASCII-only JSON.
+
+    IronPython 2.7 fails on non-ASCII text when ensure_ascii is True, and Revit
+    uses that text routinely: an 18 inch round duct reports its size as 18"\xf8.
+    Escaping afterward gives the same output without that failure.
+    """
+    text = json.dumps(value, ensure_ascii=False)
+    return "".join(
+        character if ord(character) < 128 else "\\u{0:04x}".format(ord(character))
+        for character in text
+    )
 
 
 def make_file_uri(path):
@@ -267,9 +284,35 @@ def get_parameter_write_state(element, built_in_parameter):
     return "writable"
 
 
+def get_duct_type_shape(duct_type):
+    if duct_type.Shape == ConnectorProfileType.Round:
+        return "round"
+    if duct_type.Shape == ConnectorProfileType.Rectangular:
+        return "rectangular"
+    return None
+
+
+def get_duct_types():
+    """List the project's round and rectangular duct types for the web app."""
+    duct_types = []
+    for duct_type in FilteredElementCollector(doc).OfClass(DuctType):
+        shape = get_duct_type_shape(duct_type)
+        if shape is None:
+            continue
+        duct_types.append({
+            "id": get_element_id_value(duct_type),
+            "shape": shape,
+            "name": "{0}: {1}".format(
+                safe_str(duct_type.FamilyName),
+                param_string(duct_type, BuiltInParameter.SYMBOL_NAME_PARAM)
+            ),
+        })
+    return sorted(duct_types, key=lambda item: item["name"].lower())
+
+
 def read_duct_data(element):
     if not is_duct_curve_element(element):
-        raise Exception("Select a rigid duct. Flex ducts and fittings are not supported in this MVP.")
+        raise Exception("Select a rigid duct. Flex ducts and fittings are not supported.")
 
     diameter_internal = param_double(element, BuiltInParameter.RBS_CURVE_DIAMETER_PARAM)
     width_internal = param_double(element, BuiltInParameter.RBS_CURVE_WIDTH_PARAM)
@@ -313,6 +356,7 @@ def read_duct_data(element):
         "velocityFpm": velocity_fpm,
         "frictionInWgPer100Ft": friction_inwg_per_100ft,
         "writeState": {},
+        "ductTypes": get_duct_types(),
     }
 
     if shape == "round":
@@ -392,7 +436,41 @@ def request_number(payload, key, label):
     return value
 
 
+def find_duct_type(type_id, shape):
+    for duct_type in FilteredElementCollector(doc).OfClass(DuctType):
+        if get_element_id_value(duct_type) == type_id and get_duct_type_shape(duct_type) == shape:
+            return duct_type
+    raise Exception("Choose a {0} duct type that is in this project.".format(shape))
+
+
+def change_duct_type(element, duct_type):
+    """Assign a type and return the element, which Revit may have replaced."""
+    new_id = element.ChangeTypeId(duct_type.Id)
+    if new_id is not None and element_id_value(new_id) > 0:
+        return doc.GetElement(new_id)
+    return element
+
+
+def count_connections(element):
+    count = 0
+    try:
+        for connector in element.ConnectorManager.Connectors:
+            try:
+                if connector.IsConnected:
+                    count += 1
+            except:
+                pass  # Logical connectors do not support IsConnected.
+    except:
+        pass
+    return count
+
+
 def apply_duct_size(element, payload):
+    """Resize a duct, changing its type first when the requested shape differs.
+
+    Returns the resulting element, a status, and a message. The type and size
+    share one transaction, so a failure or an undo never leaves half a change.
+    """
     if payload is None:
         raise Exception("No duct size was provided by the web app.")
 
@@ -401,45 +479,43 @@ def apply_duct_size(element, payload):
     if requested_element_id is not None and int(requested_element_id) != current_data["elementId"]:
         raise Exception("The selected Revit duct no longer matches the web app selection.")
 
-    requested_shape = safe_str(payload.get("shape"))
-    if requested_shape != current_data["shape"]:
-        raise Exception("Shape changes are not supported in this MVP. Select a {0} size.".format(current_data["shape"]))
-
-    if requested_shape == "round":
+    shape = safe_str(payload.get("shape"))
+    if shape == "round":
         diameter_in = request_number(payload, "diameterIn", "Diameter")
-        diameter_param = ensure_writable_parameter(
-            element,
-            BuiltInParameter.RBS_CURVE_DIAMETER_PARAM,
-            "diameter"
-        )
+        sizes = [(BuiltInParameter.RBS_CURVE_DIAMETER_PARAM, "diameter", diameter_in)]
+        size_text = "{0:g} in round".format(diameter_in)
+    elif shape == "rectangular":
+        width_in = request_number(payload, "widthIn", "Width")
+        height_in = request_number(payload, "heightIn", "Height")
+        sizes = [
+            (BuiltInParameter.RBS_CURVE_WIDTH_PARAM, "width", width_in),
+            (BuiltInParameter.RBS_CURVE_HEIGHT_PARAM, "height", height_in),
+        ]
+        size_text = "{0:g} x {1:g} in".format(width_in, height_in)
+    else:
+        raise Exception("Choose a round or rectangular size.")
 
-        transaction = Transaction(doc, "Resize Ductulator Duct")
-        try:
-            transaction.Start()
-            diameter_param.Set(inches_to_internal_feet(diameter_in))
-            doc.Regenerate()
-            transaction.Commit()
-        except:
-            try:
-                transaction.RollBack()
-            except:
-                pass
-            raise
+    duct_type = None
+    if shape != current_data["shape"]:
+        duct_type = find_duct_type(int(payload.get("ductTypeId") or 0), shape)
 
-        return "Updated duct {0} to {1:g} in diameter.".format(current_data["elementId"], diameter_in)
-
-    width_in = request_number(payload, "widthIn", "Width")
-    height_in = request_number(payload, "heightIn", "Height")
-    width_param = ensure_writable_parameter(element, BuiltInParameter.RBS_CURVE_WIDTH_PARAM, "width")
-    height_param = ensure_writable_parameter(element, BuiltInParameter.RBS_CURVE_HEIGHT_PARAM, "height")
-
+    connections_before = count_connections(element)
     transaction = Transaction(doc, "Resize Ductulator Duct")
     try:
         transaction.Start()
-        width_param.Set(inches_to_internal_feet(width_in))
-        height_param.Set(inches_to_internal_feet(height_in))
+        if duct_type is not None:
+            element = change_duct_type(element, duct_type)
+            # The new shape's size parameters exist only after regeneration.
+            doc.Regenerate()
+        for built_in_parameter, label, inches in sizes:
+            param = ensure_writable_parameter(element, built_in_parameter, label)
+            param.Set(inches_to_internal_feet(inches))
         doc.Regenerate()
-        transaction.Commit()
+        if read_duct_data(element)["shape"] != shape:
+            raise Exception("Revit did not change the duct to {0}.".format(shape))
+        # Revit's failure handling can roll back without raising an exception.
+        if transaction.Commit() != TransactionStatus.Committed:
+            raise Exception("Revit did not accept the change, so the duct was left as it was.")
     except:
         try:
             transaction.RollBack()
@@ -447,7 +523,12 @@ def apply_duct_size(element, payload):
             pass
         raise
 
-    return "Updated duct {0} to {1:g} x {2:g} in.".format(current_data["elementId"], width_in, height_in)
+    message = "Updated duct {0} to {1}.".format(get_element_id_value(element), size_text)
+    lost = connections_before - count_connections(element)
+    if lost > 0:
+        return element, "warning", "{0} {1} came apart. Check the adjoining fittings in Revit.".format(
+            message, "1 connection" if lost == 1 else "{0} connections".format(lost))
+    return element, "ready", message
 
 
 # ____________________________________________________________________ EXTERNAL EVENT
@@ -514,10 +595,10 @@ class DuctResizeHandler(IExternalEventHandler):
                 if self.duct is None:
                     raise Exception("No Revit duct is loaded. Click Select Duct first.")
 
-                message = apply_duct_size(self.duct, payload)
+                self.duct, status, message = apply_duct_size(self.duct, payload)
                 duct_data = read_duct_data(self.duct)
                 result = {
-                    "status": "ready",
+                    "status": status,
                     "message": message,
                     "duct": duct_data,
                 }
@@ -538,7 +619,18 @@ class DuctResizeHandler(IExternalEventHandler):
             pass
 
         if self.window is not None:
-            self.window.send_resize_result(result)
+            try:
+                self.window.send_resize_result(result)
+            except:
+                try:
+                    LOGGER.debug(traceback.format_exc())
+                except:
+                    pass
+                # The page waits for a reply, so always send one it can show.
+                self.window.send_resize_result({
+                    "status": "warning",
+                    "message": "Revit finished, but the result could not be shown. Select the duct again.",
+                })
 
 
 # ____________________________________________________________________ WEBVIEW WINDOW

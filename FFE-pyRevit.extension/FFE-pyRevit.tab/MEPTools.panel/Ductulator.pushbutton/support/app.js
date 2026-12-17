@@ -1,4 +1,8 @@
-(function attachCalculator(globalScope) {
+// Ductulator page logic. One state object feeds one render path:
+//   Revit or user input -> state -> build*/get* functions -> render.
+// The calculation and state functions never touch the DOM, so they can be
+// tested in Node (tests/ductulator.test.cjs).
+(function attachDuctulator(globalScope) {
   "use strict";
 
   const FT_TO_M = 0.3048;
@@ -12,426 +16,11 @@
   const RE_TURBULENT_FLOOR = 4000;
   const LENGTH_100_FT_M = 100 * FT_TO_M;
 
-  const revitBridge = {
-    available: false,
-    duct: null,
-    selectedSize: null,
-    pendingDuct: null,
-    hasPendingDuct: false,
-    selectionPending: false
-  };
-
   function isFiniteNumber(value) {
     if (value === null || value === undefined || value === "") {
       return false;
     }
     return Number.isFinite(Number(value));
-  }
-
-  function cleanNumber(value, digits) {
-    if (!isFiniteNumber(value)) {
-      return "";
-    }
-
-    return Number(Number(value).toFixed(digits)).toString();
-  }
-
-  function activateTab(tabName) {
-    if (typeof document === "undefined") {
-      return;
-    }
-
-    var tabButton = document.querySelector('.tab-btn[data-tab="' + tabName + '"]');
-    if (tabButton) {
-      tabButton.click();
-    }
-  }
-
-  function getRevitStatusBanner() {
-    if (typeof document === "undefined") {
-      return null;
-    }
-    return document.querySelector("#revit-status-banner");
-  }
-
-  function setRevitStatus(statusOrState, message) {
-    var state = typeof statusOrState === "object"
-      ? statusOrState
-      : { status: statusOrState || "idle", message: message || "" };
-    var banner = getRevitStatusBanner();
-
-    if (banner && state.message) {
-      updateStatusBanner(banner, state);
-    }
-  }
-
-  function postRevitMessage(message) {
-    if (
-      globalScope.chrome &&
-      globalScope.chrome.webview &&
-      typeof globalScope.chrome.webview.postMessage === "function"
-    ) {
-      globalScope.chrome.webview.postMessage(JSON.stringify(message));
-      return true;
-    }
-
-    setRevitStatus("error", "Revit bridge is not available in this browser.");
-    return false;
-  }
-
-  function formatMaybe(value, formatter) {
-    if (!isFiniteNumber(value)) {
-      return "-";
-    }
-    return formatter(Number(value));
-  }
-
-  function describeRevitDuct(duct) {
-    if (!duct) {
-      return "No Revit duct loaded.";
-    }
-
-    var sizeText;
-    if (duct.shape === "round") {
-      sizeText = formatMaybe(duct.diameterIn, function (value) {
-        return formatDimension(value) + " round";
-      });
-    } else {
-      sizeText = formatMaybe(duct.widthIn, function (width) {
-        return formatDimension(width) + " x " + formatMaybe(duct.heightIn, formatDimension);
-      });
-    }
-
-    var bits = [
-      "Element " + duct.elementId,
-      sizeText
-    ];
-
-    if (duct.flowCfm !== null && duct.flowCfm !== undefined && isFiniteNumber(duct.flowCfm)) {
-      bits.push(formatFlow(Number(duct.flowCfm)) + " CFM");
-    }
-
-    if (duct.systemName) {
-      bits.push(duct.systemName);
-    }
-
-    return bits.join(" | ");
-  }
-
-  function renderRevitDuctSummary() {
-    var summary = typeof document !== "undefined"
-      ? document.querySelector("#revit-duct-summary")
-      : null;
-    if (summary) {
-      summary.textContent = describeRevitDuct(revitBridge.duct);
-    }
-  }
-
-  function describeSelectedSize(selectedSize) {
-    if (!selectedSize) {
-      return "Select a generated same-shape size to apply it to the Revit duct.";
-    }
-
-    if (selectedSize.shape === "round") {
-      return "Selected " + formatDimension(selectedSize.diameterIn) + " round.";
-    }
-
-    return "Selected " +
-      formatDimension(selectedSize.widthIn) +
-      " x " +
-      formatDimension(selectedSize.heightIn) +
-      ".";
-  }
-
-  function updateRevitApplyUi() {
-    if (typeof document === "undefined") {
-      return;
-    }
-
-    var selectionSummary = document.querySelector("#revit-selection-summary");
-    var applyButton = document.querySelector("#revit-apply-button");
-    var selectButton = document.querySelector("#revit-select-button");
-    var selectedSize = revitBridge.selectedSize;
-    var duct = revitBridge.duct;
-    var hasSameShapeSelection = Boolean(
-      duct &&
-      selectedSize &&
-      selectedSize.shape === duct.shape
-    );
-
-    if (selectionSummary) {
-      selectionSummary.textContent = describeSelectedSize(selectedSize);
-    }
-
-    if (applyButton) {
-      applyButton.disabled = !hasSameShapeSelection;
-    }
-
-    if (selectButton) {
-      selectButton.disabled = revitBridge.selectionPending;
-    }
-  }
-
-  function clearRevitSelection() {
-    revitBridge.selectedSize = null;
-    if (typeof document !== "undefined") {
-      document.querySelectorAll(".is-revit-selected").forEach(function (element) {
-        element.classList.remove("is-revit-selected");
-      });
-    }
-    updateRevitApplyUi();
-  }
-
-  function isSameDuctSize(candidate, duct) {
-    if (!candidate || !duct || candidate.shape !== duct.shape) {
-      return false;
-    }
-
-    if (candidate.shape === "round") {
-      return Math.abs(Number(candidate.diameterIn) - Number(duct.diameterIn)) <= 0.01;
-    }
-
-    return (
-      Math.abs(Number(candidate.widthIn) - Number(duct.widthIn)) <= 0.01 &&
-      Math.abs(Number(candidate.heightIn) - Number(duct.heightIn)) <= 0.01
-    );
-  }
-
-  function readSizeFromOptionElement(element) {
-    if (!element || !element.dataset || !element.dataset.shape) {
-      return null;
-    }
-
-    if (element.dataset.shape === "round") {
-      return {
-        shape: "round",
-        diameterIn: Number(element.dataset.diameterIn)
-      };
-    }
-
-    return {
-      shape: "rectangular",
-      widthIn: Number(element.dataset.widthIn),
-      heightIn: Number(element.dataset.heightIn)
-    };
-  }
-
-  function highlightOriginalRevitSize() {
-    if (typeof document === "undefined") {
-      return;
-    }
-
-    document.querySelectorAll(".is-revit-original").forEach(function (element) {
-      element.classList.remove("is-revit-original");
-    });
-
-    if (!revitBridge.duct) {
-      return;
-    }
-
-    document.querySelectorAll("[data-revit-size-option='true']").forEach(function (element) {
-      if (isSameDuctSize(readSizeFromOptionElement(element), revitBridge.duct)) {
-        element.classList.add("is-revit-original");
-      }
-    });
-  }
-
-  function selectRevitSize(size, element) {
-    if (!revitBridge.duct) {
-      setRevitStatus("warning", "This size is selected, but no Revit duct is loaded.");
-      return;
-    }
-
-    clearRevitSelection();
-
-    revitBridge.selectedSize = Object.assign(
-      { elementId: revitBridge.duct.elementId },
-      size
-    );
-
-    if (element) {
-      element.classList.add("is-revit-selected");
-    }
-
-    updateRevitApplyUi();
-
-    if (size.shape !== revitBridge.duct.shape) {
-      setRevitStatus("error", "Shape changes are not supported in this MVP.");
-      return;
-    }
-
-    setRevitStatus("ready", describeSelectedSize(revitBridge.selectedSize));
-  }
-
-  function applySelectedRevitSize() {
-    if (!revitBridge.selectedSize) {
-      setRevitStatus("warning", "Select a generated duct size first.");
-      return;
-    }
-
-    if (!revitBridge.duct) {
-      setRevitStatus("error", "No Revit duct is loaded.");
-      return;
-    }
-
-    if (revitBridge.selectedSize.shape !== revitBridge.duct.shape) {
-      setRevitStatus("error", "Shape changes are not supported in this MVP.");
-      return;
-    }
-
-    setRevitStatus("warning", "Sending selected size to Revit...");
-    postRevitMessage({
-      type: "applyDuctSize",
-      payload: revitBridge.selectedSize
-    });
-  }
-
-  function requestRevitDuctSelection() {
-    showRevitPanel();
-    revitBridge.available = true;
-    revitBridge.selectionPending = true;
-    updateRevitApplyUi();
-    setRevitStatus("warning", "Select one rigid duct in Revit...");
-
-    if (!postRevitMessage({ type: "selectDuct" })) {
-      revitBridge.selectionPending = false;
-      updateRevitApplyUi();
-    }
-  }
-
-  function writeFieldValue(form, selector, value, digits) {
-    var field = form ? form.querySelector(selector) : null;
-    if (!field) {
-      return;
-    }
-    field.value = cleanNumber(value, digits);
-  }
-
-  function loadDuctIntoCalculator(duct) {
-    var form = typeof document !== "undefined"
-      ? document.querySelector("#calculator-form")
-      : null;
-    if (!form || !duct) {
-      return;
-    }
-
-    var shapeSelector = 'input[name="ductType"][value="' + duct.shape + '"]';
-    var shapeInput = form.querySelector(shapeSelector);
-    if (shapeInput) {
-      shapeInput.checked = true;
-    }
-
-    writeFieldValue(form, "#diameter", duct.shape === "round" ? duct.diameterIn : null, 3);
-    writeFieldValue(form, "#width", duct.shape === "rectangular" ? duct.widthIn : null, 3);
-    writeFieldValue(form, "#height", duct.shape === "rectangular" ? duct.heightIn : null, 3);
-    writeFieldValue(form, "#flowRate", duct.flowCfm, 1);
-    writeFieldValue(form, "#velocity", null, 1);
-    writeFieldValue(form, "#pressureDrop", null, 4);
-
-    if (!form.querySelector("#maxAspectRatio").value.trim()) {
-      form.querySelector("#maxAspectRatio").value = "4.0";
-    }
-
-    toggleShapeFields(form);
-    updateOperatingFieldLocks(form);
-    form.dispatchEvent(new Event("input", { bubbles: true }));
-  }
-
-  function loadDuctIntoGrid(duct) {
-    var form = typeof document !== "undefined"
-      ? document.querySelector("#grid-form")
-      : null;
-    if (!form || !duct) {
-      return;
-    }
-
-    var shapeInput = form.querySelector('input[name="gridDuctType"][value="' + duct.shape + '"]');
-    if (shapeInput) {
-      shapeInput.checked = true;
-      shapeInput.dispatchEvent(new Event("change", { bubbles: true }));
-    }
-
-    writeFieldValue(form, "#gridFlowRate", duct.flowCfm, 1);
-
-    if (isFiniteNumber(duct.frictionInWgPer100Ft)) {
-      var pressureMetric = form.querySelector('input[name="gridMetric"][value="pressure_drop"]');
-      if (pressureMetric) {
-        pressureMetric.checked = true;
-        pressureMetric.dispatchEvent(new Event("change", { bubbles: true }));
-      }
-      writeFieldValue(form, "#gridTargetValue", duct.frictionInWgPer100Ft, 4);
-    } else if (isFiniteNumber(duct.velocityFpm)) {
-      var velocityMetric = form.querySelector('input[name="gridMetric"][value="velocity"]');
-      if (velocityMetric) {
-        velocityMetric.checked = true;
-        velocityMetric.dispatchEvent(new Event("change", { bubbles: true }));
-      }
-      writeFieldValue(form, "#gridTargetValue", duct.velocityFpm, 1);
-    }
-  }
-
-  function showRevitPanel() {
-    var panel = typeof document !== "undefined"
-      ? document.querySelector("#revit-bridge-panel")
-      : null;
-    if (panel) {
-      panel.hidden = false;
-    }
-  }
-
-  function loadRevitDuct(duct) {
-    revitBridge.available = true;
-    revitBridge.selectionPending = false;
-    revitBridge.duct = duct || null;
-    revitBridge.selectedSize = null;
-
-    if (typeof document === "undefined" || document.readyState === "loading") {
-      revitBridge.pendingDuct = duct || null;
-      revitBridge.hasPendingDuct = true;
-      return;
-    }
-
-    showRevitPanel();
-    renderRevitDuctSummary();
-    if (duct) {
-      loadDuctIntoCalculator(duct);
-      loadDuctIntoGrid(duct);
-    }
-    clearRevitSelection();
-    highlightOriginalRevitSize();
-    activateTab("ductulator");
-    if (duct) {
-      setRevitStatus("ready", "Loaded Revit duct: " + describeRevitDuct(duct));
-    } else {
-      setRevitStatus("idle", "No Revit duct loaded. Click Select Duct to choose one.");
-    }
-  }
-
-  function handleResizeResult(result) {
-    revitBridge.selectionPending = false;
-
-    if (result && result.duct) {
-      loadRevitDuct(result.duct);
-    } else {
-      updateRevitApplyUi();
-    }
-
-    if (result) {
-      setRevitStatus(result.status || "idle", result.message || "");
-    }
-  }
-
-  function flushPendingRevitDuct() {
-    if (revitBridge.hasPendingDuct) {
-      var pendingDuct = revitBridge.pendingDuct;
-      revitBridge.pendingDuct = null;
-      revitBridge.hasPendingDuct = false;
-      loadRevitDuct(pendingDuct);
-    }
-  }
-
-  function notifyRevitAppReady() {
-    postRevitMessage({ type: "appReady" });
   }
 
   function parseOptionalPositive(rawValue) {
@@ -973,237 +562,6 @@
     return { bg: "rgb(" + r + "," + g + "," + b + ")", text: textColor };
   }
 
-  // ── Solution Grid rendering ──────────────────────────────────────
-  function renderRoundGrid(state, container, primaryMetric, target) {
-    container.innerHTML = "";
-    if (state.status !== "ready" || !state.rows || !state.rows.length) {
-      return;
-    }
-
-    var wrapper = document.createElement("div");
-    wrapper.className = "table-scroll";
-
-    var table = document.createElement("table");
-    table.className = "solution-table";
-    table.id = "ductulator-table";
-
-    table.innerHTML = "<thead><tr>" +
-      "<th>Diameter (in)</th>" +
-      "<th>Area (ft\u00b2)</th>" +
-      "<th>Velocity (fpm)</th>" +
-      "<th>Pressure Drop (in.\u00a0w.c.\u00a0/\u00a0100\u2019)</th>" +
-      "<th>Reynolds</th>" +
-      "<th>Friction Factor</th>" +
-      "</tr></thead>";
-
-    var tbody = document.createElement("tbody");
-    state.rows.forEach(function (row) {
-      var tr = document.createElement("tr");
-      var heatValue = primaryMetric === "velocity" ? row.velocity : row.pressureDrop;
-      var heat = heatColor(heatValue, target);
-
-      tr.className = "solution-row";
-      tr.tabIndex = 0;
-      tr.setAttribute("role", "button");
-      tr.setAttribute("aria-label", "Select " + row.diameterIn + " inch round duct");
-      tr.addEventListener("click", function () {
-        selectRevitSize({ shape: "round", diameterIn: row.diameterIn }, tr);
-      });
-      tr.addEventListener("keydown", function (event) {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          selectRevitSize({ shape: "round", diameterIn: row.diameterIn }, tr);
-        }
-      });
-
-      ["diameterIn", "areaSqFt", "velocity", "pressureDrop", "reynolds", "frictionFactor"].forEach(function (key, i) {
-        var td = document.createElement("td");
-        td.className = "num";
-        if (i === 0) {
-          td.textContent = row.diameterIn;
-          td.className = "num solution-cell";
-          td.dataset.revitSizeOption = "true";
-          td.dataset.shape = "round";
-          td.dataset.diameterIn = row.diameterIn;
-          if (isSameDuctSize({ shape: "round", diameterIn: row.diameterIn }, revitBridge.duct)) {
-            td.classList.add("is-revit-original");
-          }
-        }
-        else if (i === 1) { td.textContent = formatArea(row.areaSqFt); }
-        else if (i === 2) {
-          td.textContent = formatVelocity(row.velocity);
-          if (primaryMetric === "velocity" && heat) {
-            td.style.background = heat.bg;
-            td.style.color = heat.text;
-            td.style.fontWeight = "700";
-          }
-        }
-        else if (i === 3) {
-          td.textContent = formatPressure(row.pressureDrop);
-          if (primaryMetric === "pressure_drop" && heat) {
-            td.style.background = heat.bg;
-            td.style.color = heat.text;
-            td.style.fontWeight = "700";
-          }
-        }
-        else if (i === 4) { td.textContent = formatValue(row.reynolds, { maximumFractionDigits: 0 }); }
-        else { td.textContent = formatFriction(row.frictionFactor); }
-        tr.appendChild(td);
-      });
-
-      tbody.appendChild(tr);
-    });
-
-    table.appendChild(tbody);
-    wrapper.appendChild(table);
-    container.appendChild(wrapper);
-  }
-
-  function renderRectangularGrid(state, container, primaryMetric, target) {
-    container.innerHTML = "";
-    if (state.status !== "ready" || !state.cells || !state.cells.length) {
-      return;
-    }
-
-    var { widths, heights, cells } = state;
-    var cellMap = new Map();
-    cells.forEach(function (cell) {
-      cellMap.set(cell.widthIn + "," + cell.heightIn, cell);
-    });
-
-    var wrapper = document.createElement("div");
-    wrapper.className = "table-scroll";
-
-    var table = document.createElement("table");
-    table.className = "solution-table rect-matrix";
-    table.id = "ductulator-table";
-
-    var thead = document.createElement("thead");
-    var headerRow = document.createElement("tr");
-    var cornerTh = document.createElement("th");
-    cornerTh.textContent = "H \u2193 \\ W \u2192 (in)";
-    cornerTh.className = "corner-cell";
-    headerRow.appendChild(cornerTh);
-    widths.forEach(function (w) {
-      var th = document.createElement("th");
-      th.textContent = w;
-      headerRow.appendChild(th);
-    });
-    thead.appendChild(headerRow);
-    table.appendChild(thead);
-
-    var tbody = document.createElement("tbody");
-    heights.forEach(function (h) {
-      var tr = document.createElement("tr");
-      var rowTh = document.createElement("th");
-      rowTh.textContent = h;
-      tr.appendChild(rowTh);
-
-      widths.forEach(function (w) {
-        var td = document.createElement("td");
-        var cell = cellMap.get(w + "," + h);
-        if (cell) {
-          var value = primaryMetric === "velocity" ? cell.velocity : cell.pressureDrop;
-          td.textContent = primaryMetric === "velocity" ? formatVelocity(value) : formatPressure(value);
-          var heat = heatColor(value, target);
-          if (heat) {
-            td.style.background = heat.bg;
-            td.style.color = heat.text;
-            td.style.fontWeight = "700";
-          }
-          td.className = "num solution-cell";
-          td.dataset.revitSizeOption = "true";
-          td.dataset.shape = "rectangular";
-          td.dataset.widthIn = w;
-          td.dataset.heightIn = h;
-          if (isSameDuctSize({ shape: "rectangular", widthIn: w, heightIn: h }, revitBridge.duct)) {
-            td.classList.add("is-revit-original");
-          }
-          td.tabIndex = 0;
-          td.setAttribute("role", "button");
-          td.setAttribute("aria-label", "Select " + w + " by " + h + " inch rectangular duct");
-          td.addEventListener("click", function () {
-            selectRevitSize({ shape: "rectangular", widthIn: w, heightIn: h }, td);
-          });
-          td.addEventListener("keydown", function (event) {
-            if (event.key === "Enter" || event.key === " ") {
-              event.preventDefault();
-              selectRevitSize({ shape: "rectangular", widthIn: w, heightIn: h }, td);
-            }
-          });
-        } else {
-          td.textContent = "\u2014";
-          td.className = "no-value";
-        }
-        tr.appendChild(td);
-      });
-
-      tbody.appendChild(tr);
-    });
-    table.appendChild(tbody);
-    wrapper.appendChild(table);
-    container.appendChild(wrapper);
-  }
-
-  // ── Export ───────────────────────────────────────────────────────
-  var _lastGridState = null;
-  var _lastGridMetric = null;
-
-  function exportCSV() {
-    if (!_lastGridState || _lastGridState.status !== "ready") { return; }
-    var lines = [];
-    if (_lastGridState.rows) {
-      lines.push("Diameter (in),Area (ft2),Velocity (fpm),Pressure Drop (in.wc/100'),Reynolds,Friction Factor");
-      _lastGridState.rows.forEach(function (row) {
-        lines.push([
-          row.diameterIn,
-          row.areaSqFt.toFixed(4),
-          row.velocity.toFixed(1),
-          row.pressureDrop.toFixed(4),
-          Math.round(row.reynolds),
-          row.frictionFactor.toFixed(4)
-        ].join(","));
-      });
-    } else if (_lastGridState.cells) {
-      var widths = _lastGridState.widths;
-      var heights = _lastGridState.heights;
-      var cellMap = new Map();
-      _lastGridState.cells.forEach(function (c) { cellMap.set(c.widthIn + "," + c.heightIn, c); });
-      var unit = _lastGridMetric === "velocity" ? "fpm" : "in.wc/100'";
-      lines.push("Height (in)," + widths.map(function (w) { return "W=" + w + " (" + unit + ")"; }).join(","));
-      heights.forEach(function (h) {
-        var row = [h];
-        widths.forEach(function (w) {
-          var cell = cellMap.get(w + "," + h);
-          if (cell) {
-            var val = _lastGridMetric === "velocity" ? cell.velocity : cell.pressureDrop;
-            row.push(val.toFixed(_lastGridMetric === "velocity" ? 1 : 4));
-          } else { row.push(""); }
-        });
-        lines.push(row.join(","));
-      });
-    }
-    var blob = new Blob([lines.join("\n")], { type: "text/csv" });
-    var url = URL.createObjectURL(blob);
-    var a = document.createElement("a");
-    a.href = url;
-    a.download = "ductulator.csv";
-    a.click();
-    URL.revokeObjectURL(url);
-  }
-
-  function exportImage() {
-    var table = document.getElementById("ductulator-table");
-    if (!table || typeof html2canvas === "undefined") { return; }
-    var wrapper = table.closest(".table-scroll") || table;
-    html2canvas(wrapper, { backgroundColor: "#ffffff", scale: 2 }).then(function (canvas) {
-      var a = document.createElement("a");
-      a.download = "ductulator.png";
-      a.href = canvas.toDataURL("image/png");
-      a.click();
-    });
-  }
-
   function formatValue(value, options) {
     if (!Number.isFinite(value)) {
       return "-";
@@ -1220,14 +578,6 @@
     return formatValue(value, options);
   }
 
-  function formatVelocity(value) {
-    return formatValue(value, { maximumFractionDigits: 1, minimumFractionDigits: 1 });
-  }
-
-  function formatFlow(value) {
-    return formatValue(value, { maximumFractionDigits: 1, minimumFractionDigits: 1 });
-  }
-
   function formatDimension(value) {
     return `${formatValue(value, {
       maximumFractionDigits: 2,
@@ -1239,388 +589,1147 @@
     return `${formatValue(value, {
       maximumFractionDigits: 3,
       minimumFractionDigits: 3
-    })} ft2`;
+    })} ft\u00b2`;
   }
 
   function formatFriction(value) {
     return formatValue(value, { maximumFractionDigits: 4, minimumFractionDigits: 4 });
   }
 
-  function readInputs(form) {
-    const ductType = form.querySelector('input[name="ductType"]:checked').value;
-
-    return {
-      ductType,
-      diameter: parseOptionalPositive(form.querySelector("#diameter").value),
-      width: parseOptionalPositive(form.querySelector("#width").value),
-      height: parseOptionalPositive(form.querySelector("#height").value),
-      maxAspectRatio: parseOptionalAspectRatio(form.querySelector("#maxAspectRatio").value),
-      pressureDrop: parseOptionalPositive(form.querySelector("#pressureDrop").value),
-      velocity: parseOptionalPositive(form.querySelector("#velocity").value),
-      flowRate: parseOptionalPositive(form.querySelector("#flowRate").value)
-    };
+  // Drops trailing zeros so whole-inch sizes read "24", not "24.00".
+  function formatInches(value) {
+    return formatValue(Number(value), { maximumFractionDigits: 2 });
   }
 
-  function updateStatusBanner(element, state) {
-    element.textContent = state.message;
-    element.className = "status-banner";
-
-    if (state.status === "ready") {
-      element.classList.add("is-ready");
-    } else if (state.status === "warning") {
-      element.classList.add("is-warning");
-    } else if (state.status === "error") {
-      element.classList.add("is-error");
+  function formatSize(size) {
+    if (size.shape === "round") {
+      return formatInches(size.diameterIn) + " in round";
     }
+    return formatInches(size.widthIn) + " \u00d7 " + formatInches(size.heightIn) + " in";
   }
 
-  function updateResults(state, outputs) {
-    if (!state.result) {
-      outputs.pressure.textContent = "-";
-      outputs.velocity.textContent = "-";
-      outputs.flow.textContent = "-";
-      outputs.reynolds.textContent = "-";
-      outputs.hydraulic.textContent = state.geometry
-        ? formatDimension(state.geometry.hydraulicDiameterIn)
-        : "-";
-      outputs.area.textContent = state.geometry ? formatArea(state.geometry.areaSqFt) : "-";
-      outputs.friction.textContent = "-";
-      outputs.solvePath.textContent = "-";
-      return;
-    }
-
-    outputs.pressure.textContent = formatPressure(state.result.pressureDrop);
-    outputs.velocity.textContent = formatVelocity(state.result.velocity);
-    outputs.flow.textContent = formatFlow(state.result.flowRate);
-    outputs.reynolds.textContent = formatValue(state.result.reynolds, {
-      maximumFractionDigits: 0
-    });
-    outputs.hydraulic.textContent = formatDimension(state.result.hydraulicDiameterIn);
-    outputs.area.textContent = formatArea(state.result.areaSqFt);
-    outputs.friction.textContent = formatFriction(state.result.frictionFactor);
-    outputs.solvePath.textContent = state.result.solvePath;
+  function formatAirflow(value) {
+    return formatValue(Number(value), { maximumFractionDigits: 1 });
   }
 
-  function toggleShapeFields(form) {
-    const selectedType = form.querySelector('input[name="ductType"]:checked').value;
-    const groups = form.querySelectorAll("[data-shape]");
-
-    groups.forEach((group) => {
-      const shouldShow = group.dataset.shape === selectedType;
-      group.classList.toggle("is-hidden", !shouldShow);
-    });
+  // Table cells use three decimals to keep the matrix narrow.
+  function formatCellPressure(value) {
+    const digits = value < 0.01 ? 4 : 3;
+    return formatValue(value, { maximumFractionDigits: digits, minimumFractionDigits: digits });
   }
 
-  function updateOperatingFieldLocks(form) {
-    const ductType = form.querySelector('input[name="ductType"]:checked').value;
-    const operatingInputs = [
-      form.querySelector("#pressureDrop"),
-      form.querySelector("#velocity"),
-      form.querySelector("#flowRate")
-    ];
-    const filledCount = operatingInputs.filter((input) => input.value.trim() !== "").length;
-    const diameter = parseOptionalPositive(form.querySelector("#diameter").value);
-    const width = parseOptionalPositive(form.querySelector("#width").value);
-    const height = parseOptionalPositive(form.querySelector("#height").value);
-    const geometryReady = ductType === "round"
-      ? diameter.provided && diameter.valid
-      : width.provided && width.valid && height.provided && height.valid;
-    const shouldLockUnusedOperatingFields = geometryReady && filledCount >= 1;
+  // ── State ────────────────────────────────────────────────────────
+  const SETTINGS_KEY = "ffe.ductulator.settings.v1";
 
-    operatingInputs.forEach((input) => {
-      const shouldDisable = shouldLockUnusedOperatingFields && input.value.trim() === "";
-      const field = input.closest(".field");
-      const group = input.closest(".input-group");
-
-      input.disabled = shouldDisable;
-      if (field) {
-        field.classList.toggle("field--disabled", shouldDisable);
-      }
-      if (group) {
-        group.classList.toggle("input-group--disabled", shouldDisable);
-      }
-    });
-  }
-
-  function clearCalculatorValuesForShapeChange(form) {
-    [
-      "#diameter",
-      "#width",
-      "#height",
-      "#pressureDrop",
-      "#velocity",
-      "#flowRate"
-    ].forEach((selector) => {
-      form.querySelector(selector).value = "";
-    });
-
-    if (!form.querySelector("#maxAspectRatio").value.trim()) {
-      form.querySelector("#maxAspectRatio").value = "4.0";
-    }
-  }
-
-  function loadExample(form) {
-    form.querySelector('input[name="ductType"][value="rectangular"]').checked = true;
-    form.querySelector("#diameter").value = "";
-    form.querySelector("#width").value = "24";
-    form.querySelector("#height").value = "12";
-    form.querySelector("#maxAspectRatio").value = "4.0";
-    form.querySelector("#pressureDrop").value = "";
-    form.querySelector("#velocity").value = "900";
-    form.querySelector("#flowRate").value = "";
-    toggleShapeFields(form);
-  }
-
-  function clearForm(form) {
-    form.reset();
-    form.querySelector('input[name="ductType"][value="rectangular"]').checked = true;
-    toggleShapeFields(form);
-  }
-
-  function initApp() {
-    const form = document.querySelector("#calculator-form");
-    if (!form) {
-      return;
-    }
-
-    const outputs = {
-      pressure: document.querySelector("#pressure-result"),
-      velocity: document.querySelector("#velocity-result"),
-      flow: document.querySelector("#flow-result"),
-      reynolds: document.querySelector("#reynolds-result"),
-      hydraulic: document.querySelector("#hydraulic-result"),
-      area: document.querySelector("#area-result"),
-      friction: document.querySelector("#friction-result"),
-      solvePath: document.querySelector("#solve-path-result")
-    };
-
-    const statusBanner = document.querySelector("#status-banner");
-    const render = function render() {
-      updateOperatingFieldLocks(form);
-      const state = solve(readInputs(form));
-      updateStatusBanner(statusBanner, state);
-      updateResults(state, outputs);
-    };
-
-    toggleShapeFields(form);
-    render();
-
-    form.addEventListener("input", render);
-    form.addEventListener("change", function handleChange(event) {
-      if (event.target.name === "ductType") {
-        clearCalculatorValuesForShapeChange(form);
-        toggleShapeFields(form);
-      }
-      render();
-    });
-
-    const exampleButton = document.querySelector("#example-button");
-    if (exampleButton) {
-      exampleButton.addEventListener("click", function handleExample() {
-        loadExample(form);
-        render();
-      });
-    }
-
-    document
-      .querySelector("#clear-button")
-      .addEventListener("click", function handleClear() {
-        clearForm(form);
-        render();
-      });
-  }
-
-  function initGridApp() {
-    var form = document.querySelector("#grid-form");
-    if (!form) { return; }
-
-    var statusBanner    = document.querySelector("#grid-status-banner");
-    var resultContainer = document.querySelector("#grid-result-container");
-    var aspectRatioGroup = document.querySelector("#gridAspectRatioGroup");
-    var minLabel = document.querySelector("#gridMinLabel");
-    var maxLabel = document.querySelector("#gridMaxLabel");
-    var minUnit  = document.querySelector("#gridMinUnit");
-    var maxUnit  = document.querySelector("#gridMaxUnit");
-    var minInput = document.querySelector("#gridMinValue");
-    var maxInput = document.querySelector("#gridMaxValue");
-
-    function getMetric() {
-      return form.querySelector('input[name="gridMetric"]:checked').value;
-    }
-
-    function getDuctType() {
-      return form.querySelector('input[name="gridDuctType"]:checked').value;
-    }
-
-    var exportBar = document.querySelector("#grid-export-bar");
-    var targetLabel = document.querySelector("#gridTargetLabel");
-    var targetUnit  = document.querySelector("#gridTargetUnit");
-
-    function getMetric() {
-      return form.querySelector('input[name="gridMetric"]:checked').value;
-    }
-
-    function getDuctType() {
-      return form.querySelector('input[name="gridDuctType"]:checked').value;
-    }
-
-    function updateLabels() {
-      var metric = getMetric();
-      var ductType = getDuctType();
-      var isVelocity = metric === "velocity";
-      var label = isVelocity ? "velocity" : "pressure drop";
-      var unit  = isVelocity ? "fpm" : "in.\u00a0w.c.";
-
-      minLabel.textContent    = "Min " + label;
-      maxLabel.textContent    = "Max " + label;
-      targetLabel.textContent = "Target " + label;
-      minUnit.textContent     = unit;
-      maxUnit.textContent     = unit;
-      targetUnit.textContent  = unit;
-
-      aspectRatioGroup.style.display = ductType === "rectangular" ? "" : "none";
-    }
-
-    function runGrid() {
-      var flowRate    = parseOptionalPositive(form.querySelector("#gridFlowRate").value);
-      var maxDuctSize = parseOptionalPositive(form.querySelector("#gridMaxDuctSize").value);
-      var minValue    = parseOptionalPositive(form.querySelector("#gridMinValue").value);
-      var maxValue    = parseOptionalPositive(form.querySelector("#gridMaxValue").value);
-      var targetValue = parseOptionalPositive(form.querySelector("#gridTargetValue").value);
-      var metric      = getMetric();
-      var ductType    = getDuctType();
-      var target      = (targetValue.provided && targetValue.valid) ? targetValue.value : null;
-
-      if (!flowRate.provided || !flowRate.valid) {
-        updateStatusBanner(statusBanner, { status: "error", message: "Enter a valid flow rate." });
-        resultContainer.innerHTML = "";
-        exportBar.style.display = "none";
-        return;
-      }
-      if (!maxDuctSize.provided || !maxDuctSize.valid) {
-        updateStatusBanner(statusBanner, { status: "error", message: "Enter a valid maximum duct size." });
-        resultContainer.innerHTML = "";
-        exportBar.style.display = "none";
-        return;
-      }
-      if (!minValue.provided || !minValue.valid) {
-        updateStatusBanner(statusBanner, { status: "error", message: "Enter a valid minimum bound." });
-        resultContainer.innerHTML = "";
-        exportBar.style.display = "none";
-        return;
-      }
-      if (!maxValue.provided || !maxValue.valid) {
-        updateStatusBanner(statusBanner, { status: "error", message: "Enter a valid maximum bound." });
-        resultContainer.innerHTML = "";
-        exportBar.style.display = "none";
-        return;
-      }
-
-      var state;
-
-      if (ductType === "round") {
-        state = generateRoundSolutionGrid(flowRate.value, metric, maxDuctSize.value, minValue.value, maxValue.value);
-        updateStatusBanner(statusBanner, state);
-        renderRoundGrid(state, resultContainer, metric, target);
-      } else {
-        var maxAspectRatio = parseOptionalPositive(form.querySelector("#gridMaxAspectRatio").value);
-        if (!maxAspectRatio.provided || !maxAspectRatio.valid) {
-          updateStatusBanner(statusBanner, { status: "error", message: "Enter a valid maximum aspect ratio." });
-          resultContainer.innerHTML = "";
-          exportBar.style.display = "none";
-          return;
-        }
-        state = generateRectangularSolutionGrid(flowRate.value, metric, maxAspectRatio.value, maxDuctSize.value, minValue.value, maxValue.value);
-        updateStatusBanner(statusBanner, state);
-        renderRectangularGrid(state, resultContainer, metric, target);
-      }
-
-      _lastGridState  = state;
-      _lastGridMetric = metric;
-      exportBar.style.display = (state.status === "ready") ? "" : "none";
-      clearRevitSelection();
-    }
-
-    form.addEventListener("change", function (event) {
-      if (event.target.name === "gridMetric" || event.target.name === "gridDuctType") {
-        updateLabels();
-      }
-    });
-
-    document.querySelector("#grid-generate-button").addEventListener("click", runGrid);
-
-    document.querySelector("#grid-clear-button").addEventListener("click", function () {
-      form.reset();
-      form.querySelector('input[name="gridDuctType"][value="rectangular"]').checked = true;
-      form.querySelector('input[name="gridMetric"][value="pressure_drop"]').checked = true;
-      updateLabels();
-      updateStatusBanner(statusBanner, {
-        status: "idle",
-        message: "Enter a flow rate and bounds above, then click Generate Grid."
-      });
-      resultContainer.innerHTML = "";
-      exportBar.style.display = "none";
-      _lastGridState = null;
-      clearRevitSelection();
-    });
-
-    document.querySelector("#export-csv-button").addEventListener("click", exportCSV);
-
-    var exportImageButton = document.querySelector("#export-image-button");
-    if (typeof html2canvas === "undefined") {
-      exportImageButton.style.display = "none";
-    } else {
-      exportImageButton.addEventListener("click", exportImage);
-    }
-
-    var revitApplyButton = document.querySelector("#revit-apply-button");
-    if (revitApplyButton) {
-      revitApplyButton.addEventListener("click", applySelectedRevitSize);
-    }
-
-    var revitSelectButton = document.querySelector("#revit-select-button");
-    if (revitSelectButton) {
-      revitSelectButton.addEventListener("click", requestRevitDuctSelection);
-    }
-
-    updateLabels();
-    updateRevitApplyUi();
-  }
-
-  const api = {
-    buildGeometry,
-    computeFromFlowRate,
-    computeFromPressureDrop,
-    computeFromVelocity,
-    frictionFactor,
-    generateRectangularSolutionGrid,
-    generateRoundSolutionGrid,
-    hydraulicDiameterRectangularIn,
-    pressureDropFromVelocityMps,
-    reynoldsNumber,
-    solve,
-    solveVelocityFromPressureDrop
+  const METRICS = {
+    pressure_drop: { label: "Friction", unit: "in. w.c./100 ft", step: "0.01" },
+    velocity: { label: "Velocity", unit: "fpm", step: "50" }
   };
 
+  // Each metric owns its target and limits, because a friction limit such as
+  // 0.2 is meaningless as a velocity.
+  function defaultSettings() {
+    return {
+      metric: "pressure_drop",
+      criteria: {
+        pressure_drop: { target: "0.08", min: "0.01", max: "0.2" },
+        velocity: { target: "1000", min: "400", max: "2000" }
+      },
+      maxSize: "120",
+      maxAspect: "4"
+    };
+  }
+
+  // Keeps only usable saved values, so a half-typed entry never comes back.
+  function mergeSettings(saved) {
+    const settings = defaultSettings();
+    if (!saved || typeof saved !== "object") {
+      return settings;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(METRICS, saved.metric)) {
+      settings.metric = saved.metric;
+    }
+
+    Object.keys(METRICS).forEach(function (metric) {
+      const source = (saved.criteria && saved.criteria[metric]) || {};
+      ["target", "min", "max"].forEach(function (key) {
+        const parsed = parseOptionalPositive(source[key]);
+        if (parsed.provided && parsed.valid) {
+          settings.criteria[metric][key] = String(source[key]);
+        }
+      });
+    });
+
+    const maxSize = parseOptionalPositive(saved.maxSize);
+    if (maxSize.provided && maxSize.valid) {
+      settings.maxSize = String(saved.maxSize);
+    }
+
+    const maxAspect = parseOptionalAspectRatio(saved.maxAspect);
+    if (maxAspect.provided && maxAspect.valid) {
+      settings.maxAspect = String(saved.maxAspect);
+    }
+
+    return settings;
+  }
+
+  // Field values stay as typed text; they are parsed only when calculating.
+  function createState(savedSettings) {
+    return {
+      shape: "rectangular",
+      airflow: "",
+      settings: mergeSettings(savedSettings),
+      size: { diameter: "", width: "", height: "" },
+      duct: null,
+      ductTypeIds: { round: "", rectangular: "" },
+      pendingAction: null,
+      status: null
+    };
+  }
+
+  function ductSize(duct) {
+    return duct.shape === "round"
+      ? { shape: "round", diameterIn: Number(duct.diameterIn) }
+      : { shape: "rectangular", widthIn: Number(duct.widthIn), heightIn: Number(duct.heightIn) };
+  }
+
+  function isSameDuctSize(candidate, duct) {
+    if (!candidate || !duct || candidate.shape !== duct.shape) {
+      return false;
+    }
+
+    if (candidate.shape === "round") {
+      return Math.abs(Number(candidate.diameterIn) - Number(duct.diameterIn)) <= 0.01;
+    }
+
+    return (
+      Math.abs(Number(candidate.widthIn) - Number(duct.widthIn)) <= 0.01 &&
+      Math.abs(Number(candidate.heightIn) - Number(duct.heightIn)) <= 0.01
+    );
+  }
+
+  function setCheckedSize(state, size) {
+    const text = (value) => String(Number(Number(value).toFixed(3)));
+    if (size.shape === "round") {
+      state.size.diameter = text(size.diameterIn);
+    } else {
+      state.size.width = text(size.widthIn);
+      state.size.height = text(size.heightIn);
+    }
+  }
+
+  function hasRevitAirflow(duct) {
+    return isFiniteNumber(duct.flowCfm) && Number(duct.flowCfm) > 0;
+  }
+
+  // A newly selected duct replaces the job inputs but not the design criteria.
+  function loadDuctIntoState(state, duct) {
+    state.duct = duct || null;
+    if (!duct) {
+      return;
+    }
+
+    state.shape = duct.shape;
+    state.airflow = hasRevitAirflow(duct)
+      ? String(Number(Number(duct.flowCfm).toFixed(1)))
+      : "";
+    setCheckedSize(state, ductSize(duct));
+    state.status = hasRevitAirflow(duct)
+      ? null
+      : {
+          status: "warning",
+          message: "Revit reports no airflow for this duct. Enter an airflow to see sizes."
+        };
+  }
+
+  // Handles the reply to both bridge requests. Only a new selection reloads the
+  // inputs; an applied, failed, or canceled request leaves what the user typed.
+  function applyBridgeResult(state, result) {
+    const action = state.pendingAction;
+    state.pendingAction = null;
+    if (!result) {
+      return;
+    }
+
+    state.status = { status: result.status || "idle", message: result.message || "" };
+    if (!result.duct) {
+      return;
+    }
+
+    if (action === "apply") {
+      state.duct = result.duct;
+      return;
+    }
+
+    loadDuctIntoState(state, result.duct);
+    if (!state.status) {
+      state.status = { status: result.status || "idle", message: result.message || "" };
+    }
+  }
+
+  // ── Derived values ───────────────────────────────────────────────
+  function activeCriteria(state) {
+    return state.settings.criteria[state.settings.metric];
+  }
+
+  function positiveOrNull(rawValue) {
+    const parsed = parseOptionalPositive(rawValue);
+    return parsed.provided && parsed.valid ? parsed.value : null;
+  }
+
+  function buildGrid(state) {
+    const metric = state.settings.metric;
+    const criteria = activeCriteria(state);
+    const metricName = METRICS[metric].label.toLowerCase();
+    const airflow = parseOptionalPositive(state.airflow);
+
+    if (!airflow.provided) {
+      return { status: "idle", message: "Enter an airflow to see the sizes that work." };
+    }
+    if (!airflow.valid) {
+      return { status: "error", message: "Airflow must be greater than zero." };
+    }
+
+    const min = positiveOrNull(criteria.min);
+    const max = positiveOrNull(criteria.max);
+    const maxSize = positiveOrNull(state.settings.maxSize);
+    if (min === null || max === null) {
+      return { status: "error", message: `Under Limits, enter a minimum and maximum ${metricName} greater than zero.` };
+    }
+    if (min > max) {
+      return { status: "error", message: `Under Limits, minimum ${metricName} is higher than the maximum.` };
+    }
+    if (maxSize === null) {
+      return { status: "error", message: "Under Limits, enter a largest size greater than zero." };
+    }
+
+    let grid;
+    if (state.shape === "round") {
+      grid = generateRoundSolutionGrid(airflow.value, metric, maxSize, min, max);
+    } else {
+      const maxAspect = parseOptionalAspectRatio(state.settings.maxAspect);
+      if (!maxAspect.provided || !maxAspect.valid) {
+        return { status: "error", message: "Under Limits, enter an aspect ratio of 1 or greater." };
+      }
+      grid = generateRectangularSolutionGrid(airflow.value, metric, maxAspect.value, maxSize, min, max);
+    }
+
+    // With valid inputs, the generators only fail when nothing fits.
+    if (grid.status !== "ready") {
+      return {
+        status: "empty",
+        message: `No ${state.shape} sizes carry ${formatAirflow(airflow.value)} CFM within these limits. Try a wider ${metricName} range or a larger size under Limits.`
+      };
+    }
+    return grid;
+  }
+
+  function readCheckedSize(state) {
+    const keys = state.shape === "round" ? ["diameter"] : ["width", "height"];
+    const values = keys.map((key) => parseOptionalPositive(state.size[key]));
+
+    if (values.some((value) => !value.valid)) {
+      return { size: null, message: "Duct dimensions must be greater than zero." };
+    }
+    if (values.some((value) => !value.provided)) {
+      return {
+        size: null,
+        message: state.shape === "round"
+          ? "Click a size in the table, or type a diameter."
+          : "Click a size in the table, or type a width and height."
+      };
+    }
+
+    return {
+      size: state.shape === "round"
+        ? { shape: "round", diameterIn: values[0].value }
+        : { shape: "rectangular", widthIn: values[0].value, heightIn: values[1].value },
+      message: ""
+    };
+  }
+
+  function geometryForSize(size) {
+    const hydraulicDiameterIn = size.shape === "round"
+      ? size.diameterIn
+      : hydraulicDiameterRectangularIn(size.widthIn, size.heightIn);
+    return {
+      areaSqFt: size.shape === "round"
+        ? roundAreaSqFt(size.diameterIn)
+        : rectangularAreaSqFt(size.widthIn, size.heightIn),
+      hydraulicDiameterIn,
+      hydraulicDiameterM: hydraulicDiameterIn * IN_TO_M
+    };
+  }
+
+  // Airflow this size carries at the target, independent of the entered airflow.
+  function capacityAtTarget(geometry, metric, target) {
+    if (target === null) {
+      return null;
+    }
+    const result = metric === "velocity"
+      ? computeFromVelocity(target, geometry, "")
+      : computeFromPressureDrop(target, geometry);
+    return result.error ? null : result.flowRate;
+  }
+
+  function evaluateSize(state, size) {
+    const geometry = geometryForSize(size);
+    const airflow = positiveOrNull(state.airflow);
+    return {
+      size,
+      geometry,
+      result: airflow === null ? null : computeFromFlowRate(airflow, geometry),
+      capacity: capacityAtTarget(
+        geometry,
+        state.settings.metric,
+        positiveOrNull(activeCriteria(state).target)
+      )
+    };
+  }
+
+  function buildCheck(state) {
+    const checked = readCheckedSize(state);
+    const check = {
+      message: checked.message,
+      selected: checked.size ? evaluateSize(state, checked.size) : null,
+      current: state.duct ? evaluateSize(state, ductSize(state.duct)) : null,
+      isCurrent: isSameDuctSize(checked.size, state.duct),
+      warnings: []
+    };
+
+    if (!check.selected) {
+      return check;
+    }
+
+    const maxAspect = parseOptionalAspectRatio(state.settings.maxAspect);
+    if (checked.size.shape === "rectangular" && maxAspect.provided && maxAspect.valid) {
+      const aspect = rectangularAspectRatio(checked.size.widthIn, checked.size.heightIn);
+      if (aspect > maxAspect.value + 1e-9) {
+        check.warnings.push(
+          `Aspect ratio ${formatInches(aspect)}:1 is over your ${formatInches(maxAspect.value)}:1 limit.`
+        );
+      }
+    }
+    if (check.selected.result && check.selected.result.flowRegime === "transitional") {
+      check.warnings.push("Airflow is between laminar and turbulent, so friction is less certain.");
+    }
+    return check;
+  }
+
+  function isShapeChange(state) {
+    return Boolean(state.duct && state.shape !== state.duct.shape);
+  }
+
+  // Revit sets a duct's shape through its type, so a shape change needs a type.
+  // A project with only one type for the shape leaves nothing to ask.
+  function getDuctTypeChoice(state) {
+    const options = ((state.duct && state.duct.ductTypes) || [])
+      .filter((type) => type.shape === state.shape);
+    const chosen = options.length === 1
+      ? options[0]
+      : options.find((type) => String(type.id) === state.ductTypeIds[state.shape]);
+    return { options, chosen: chosen || null };
+  }
+
+  // Returns why Apply is unavailable, or the payload script.py expects.
+  function getApplyState(state) {
+    const blocked = (reason) => ({ enabled: false, reason, payload: null });
+    const duct = state.duct;
+
+    if (state.pendingAction) {
+      return blocked("Waiting for Revit\u2026");
+    }
+    if (!duct) {
+      return blocked("Select a Revit duct to apply a size.");
+    }
+
+    const typeChoice = isShapeChange(state) ? getDuctTypeChoice(state) : null;
+    if (typeChoice && !typeChoice.options.length) {
+      return blocked(`This project has no ${state.shape} duct types.`);
+    }
+
+    const size = readCheckedSize(state).size;
+    if (!size) {
+      return blocked("Choose a size to apply.");
+    }
+    if (typeChoice) {
+      return typeChoice.chosen
+        ? {
+            enabled: true,
+            reason: "",
+            payload: Object.assign(
+              { elementId: duct.elementId, ductTypeId: typeChoice.chosen.id },
+              size
+            )
+          }
+        : blocked(`Choose a ${state.shape} duct type.`);
+    }
+
+    const writeState = duct.writeState || {};
+    const locked = Object.keys(writeState).filter((key) => writeState[key] !== "writable");
+    if (locked.length) {
+      return blocked(`Revit won't allow changes to this duct's ${locked.join(" or ")}.`);
+    }
+    if (isSameDuctSize(size, duct)) {
+      return blocked("This is the duct's current size.");
+    }
+
+    return {
+      enabled: true,
+      reason: "",
+      payload: Object.assign({ elementId: duct.elementId }, size)
+    };
+  }
+
+  function buildCsv(grid, metric) {
+    const lines = [];
+    if (grid.rows) {
+      lines.push("Diameter (in),Area (ft2),Velocity (fpm),Pressure Drop (in.wc/100'),Reynolds,Friction Factor");
+      grid.rows.forEach(function (row) {
+        lines.push([
+          row.diameterIn,
+          row.areaSqFt.toFixed(4),
+          row.velocity.toFixed(1),
+          row.pressureDrop.toFixed(4),
+          Math.round(row.reynolds),
+          row.frictionFactor.toFixed(4)
+        ].join(","));
+      });
+      return lines.join("\n");
+    }
+
+    const isVelocity = metric === "velocity";
+    const unit = isVelocity ? "fpm" : "in.wc/100'";
+    const cellMap = mapCells(grid.cells);
+    lines.push("Height (in)," + grid.widths.map((width) => `W=${width} (${unit})`).join(","));
+    grid.heights.forEach(function (height) {
+      lines.push([height].concat(grid.widths.map(function (width) {
+        const cell = cellMap.get(width + "," + height);
+        if (!cell) {
+          return "";
+        }
+        return isVelocity ? cell.velocity.toFixed(1) : cell.pressureDrop.toFixed(4);
+      })).join(","));
+    });
+    return lines.join("\n");
+  }
+
+  function mapCells(cells) {
+    return new Map(cells.map((cell) => [cell.widthIn + "," + cell.heightIn, cell]));
+  }
+
+  // ── Page ─────────────────────────────────────────────────────────
+  const GRID_DELAY_MS = 150;
+
+  let state = createState(null);
+  let page = null;
+
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
+  function makeElement(tagName, className, text) {
+    const element = document.createElement(tagName);
+    if (className) {
+      element.className = className;
+    }
+    if (text !== undefined) {
+      element.textContent = text;
+    }
+    return element;
+  }
+
+  function readSavedSettings() {
+    try {
+      return JSON.parse(globalScope.localStorage.getItem(SETTINGS_KEY));
+    } catch (error) {
+      return null; // Storage can be unavailable; defaults still work.
+    }
+  }
+
+  function saveSettings() {
+    try {
+      globalScope.localStorage.setItem(
+        SETTINGS_KEY,
+        JSON.stringify(mergeSettings(state.settings))
+      );
+    } catch (error) {
+      // Remembering settings is a convenience, so a failure is not reported.
+    }
+  }
+
+  // Maps each text field to the state value it edits.
+  const FIELDS = {
+    airflow: { read: () => state.airflow, write: (value) => { state.airflow = value; } },
+    target: criteriaField("target"),
+    "limit-min": criteriaField("min"),
+    "limit-max": criteriaField("max"),
+    "max-size": settingField("maxSize"),
+    "max-aspect": settingField("maxAspect"),
+    diameter: sizeField("diameter"),
+    width: sizeField("width"),
+    height: sizeField("height")
+  };
+
+  function criteriaField(key) {
+    return {
+      isSetting: true,
+      isRequired: key !== "target",
+      read: () => activeCriteria(state)[key],
+      write: (value) => { activeCriteria(state)[key] = value; }
+    };
+  }
+
+  function settingField(key) {
+    return {
+      isSetting: true,
+      isRequired: true,
+      read: () => state.settings[key],
+      write: (value) => { state.settings[key] = value; }
+    };
+  }
+
+  function sizeField(key) {
+    return {
+      read: () => state.size[key],
+      write: (value) => { state.size[key] = value; }
+    };
+  }
+
+  function isFieldInvalid(id) {
+    const field = FIELDS[id];
+    const parsed = id === "max-aspect"
+      ? parseOptionalAspectRatio(field.read())
+      : parseOptionalPositive(field.read());
+    return !parsed.valid || Boolean(field.isRequired && !parsed.provided);
+  }
+
+  function renderInputs() {
+    const settings = state.settings;
+    const metric = METRICS[settings.metric];
+    const criteria = activeCriteria(state);
+
+    Object.keys(FIELDS).forEach(function (id) {
+      const input = byId(id);
+      const value = FIELDS[id].read();
+      if (input.value !== value) {
+        input.value = value;
+      }
+      input.setAttribute("aria-invalid", String(isFieldInvalid(id)));
+    });
+
+    document.querySelectorAll('input[name="shape"]').forEach(function (input) {
+      input.checked = input.value === state.shape;
+    });
+    document.querySelectorAll('input[name="metric"]').forEach(function (input) {
+      input.checked = input.value === settings.metric;
+    });
+    document.querySelectorAll("[data-shape]").forEach(function (element) {
+      element.hidden = element.dataset.shape !== state.shape;
+    });
+    document.querySelectorAll("[data-metric-unit]").forEach(function (element) {
+      element.textContent = metric.unit;
+    });
+    document.querySelectorAll("[data-metric-name]").forEach(function (element) {
+      element.textContent = metric.label.toLowerCase();
+    });
+    ["target", "limit-min", "limit-max"].forEach(function (id) {
+      byId(id).step = metric.step;
+    });
+
+    const summary = [
+      `${criteria.min || "?"}\u2013${criteria.max || "?"}`,
+      `up to ${settings.maxSize || "?"} in`
+    ];
+    if (state.shape === "rectangular") {
+      summary.push(`${settings.maxAspect || "?"}:1`);
+    }
+    byId("limits-summary").textContent = summary.join(" \u00b7 ");
+  }
+
+  function renderDuct() {
+    const duct = state.duct;
+    const facts = byId("duct-facts");
+    facts.textContent = "";
+
+    if (!duct) {
+      facts.appendChild(makeElement("span", "duct-empty", "No duct selected"));
+    } else {
+      facts.appendChild(makeElement("strong", "", formatSize(ductSize(duct))));
+      const details = [
+        hasRevitAirflow(duct) ? formatAirflow(duct.flowCfm) + " CFM" : "No airflow",
+        duct.systemName,
+        "ID " + duct.elementId
+      ];
+      details.filter(Boolean).forEach(function (detail) {
+        facts.appendChild(makeElement("span", "", detail));
+      });
+    }
+
+    const button = byId("select-duct");
+    button.textContent = duct ? "Select another duct" : "Select duct";
+    button.disabled = Boolean(state.pendingAction);
+  }
+
+  // ── Size table ───────────────────────────────────────────────────
+  function tagSizeCell(cell, size, label) {
+    cell.classList.add("size-cell");
+    cell.setAttribute("role", "gridcell");
+    cell.setAttribute("aria-label", label);
+    cell.tabIndex = -1;
+    cell.ductSize = size;
+  }
+
+  function paintHeat(cell, value, target) {
+    const heat = heatColor(value, target);
+    if (heat) {
+      cell.style.background = heat.bg;
+      cell.style.color = heat.text;
+    }
+  }
+
+  function buildRoundTable(grid, metric, target) {
+    const table = makeElement("table", "size-table size-table--round");
+    const headRow = table.createTHead().insertRow();
+    ["Diameter (in)", "Friction (in. w.c./100 ft)", "Velocity (fpm)", "Area (ft\u00b2)"].forEach(function (text) {
+      const header = makeElement("th", "", text);
+      header.scope = "col";
+      headRow.appendChild(header);
+    });
+
+    const body = table.createTBody();
+    grid.rows.forEach(function (row) {
+      const tableRow = body.insertRow();
+      const sizeCell = tableRow.insertCell();
+      const friction = tableRow.insertCell();
+      const velocity = tableRow.insertCell();
+      const area = tableRow.insertCell();
+      sizeCell.textContent = row.diameterIn;
+      friction.textContent = formatCellPressure(row.pressureDrop);
+      velocity.textContent = formatValue(row.velocity, { maximumFractionDigits: 0 });
+      area.textContent = formatValue(row.areaSqFt, { maximumFractionDigits: 2, minimumFractionDigits: 2 });
+      paintHeat(
+        metric === "velocity" ? velocity : friction,
+        metric === "velocity" ? row.velocity : row.pressureDrop,
+        target
+      );
+      tagSizeCell(
+        sizeCell,
+        { shape: "round", diameterIn: row.diameterIn },
+        `${row.diameterIn} inch round, friction ${friction.textContent}, velocity ${velocity.textContent}`
+      );
+    });
+    return table;
+  }
+
+  function buildRectangularTable(grid, metric, target) {
+    const table = makeElement("table", "size-table size-table--rectangular");
+    const headRow = table.createTHead().insertRow();
+    const corner = makeElement("th", "corner", "H \u2193  W \u2192");
+    corner.setAttribute("aria-label", "Height down, width across, in inches");
+    headRow.appendChild(corner);
+    grid.widths.forEach(function (width) {
+      const header = makeElement("th", "", width);
+      header.scope = "col";
+      headRow.appendChild(header);
+    });
+
+    const cellMap = mapCells(grid.cells);
+    const body = table.createTBody();
+    grid.heights.forEach(function (height) {
+      const tableRow = body.insertRow();
+      const header = makeElement("th", "", height);
+      header.scope = "row";
+      tableRow.appendChild(header);
+
+      grid.widths.forEach(function (width) {
+        const tableCell = tableRow.insertCell();
+        const cell = cellMap.get(width + "," + height);
+        if (!cell) {
+          return;
+        }
+        const value = metric === "velocity" ? cell.velocity : cell.pressureDrop;
+        tableCell.textContent = metric === "velocity"
+          ? formatValue(value, { maximumFractionDigits: 0 })
+          : formatCellPressure(value);
+        paintHeat(tableCell, value, target);
+        tagSizeCell(
+          tableCell,
+          { shape: "rectangular", widthIn: width, heightIn: height },
+          `${width} by ${height} inches, ${METRICS[metric].label.toLowerCase()} ${tableCell.textContent}`
+        );
+      });
+    });
+    return table;
+  }
+
+  function sizeCells() {
+    return Array.from(byId("size-table").querySelectorAll(".size-cell"));
+  }
+
+  // Scrolls only the table pane, allowing for its sticky headers.
+  function revealCell(cell, center) {
+    const pane = byId("size-table");
+    const headerCell = pane.querySelector("thead th");
+    const isRound = cell.ductSize.shape === "round";
+    const stickyTop = headerCell.offsetHeight;
+    const stickyLeft = isRound ? 0 : headerCell.offsetWidth;
+    const paneBox = pane.getBoundingClientRect();
+    const cellBox = cell.getBoundingClientRect();
+    const top = cellBox.top - paneBox.top - stickyTop;
+    const left = cellBox.left - paneBox.left - stickyLeft;
+    const roomY = pane.clientHeight - stickyTop - cellBox.height;
+    const roomX = pane.clientWidth - stickyLeft - cellBox.width;
+
+    if (top < 0 || top > roomY) {
+      pane.scrollTop += center ? top - roomY / 2 : (top < 0 ? top : top - roomY);
+    }
+    if (left < 0 || left > roomX) {
+      pane.scrollLeft += center ? left - roomX / 2 : (left < 0 ? left : left - roomX);
+    }
+  }
+
+  // Finds a practical starting point: close to target, then closest to square.
+  function findSuggestedCell(cells, grid, metric, target) {
+    if (target === null) {
+      return cells[0];
+    }
+    const options = (grid.rows || grid.cells).map(function (option) {
+      const value = metric === "velocity" ? option.velocity : option.pressureDrop;
+      return {
+        option,
+        miss: Math.abs(value - target) / target,
+        aspect: grid.rows ? 1 : rectangularAspectRatio(option.widthIn, option.heightIn)
+      };
+    });
+    const closest = Math.min(...options.map((item) => item.miss));
+    const best = options
+      .filter((item) => item.miss <= closest + 0.05)
+      .sort((a, b) => a.aspect - b.aspect)[0].option;
+    return cells.find(function (cell) {
+      return grid.rows
+        ? cell.ductSize.diameterIn === best.diameterIn
+        : cell.ductSize.widthIn === best.widthIn && cell.ductSize.heightIn === best.heightIn;
+    });
+  }
+
+  function renderGrid() {
+    const metric = state.settings.metric;
+    const target = positiveOrNull(activeCriteria(state).target);
+    const gridKey = JSON.stringify([
+      state.shape, state.airflow, metric, activeCriteria(state),
+      state.settings.maxSize, state.settings.maxAspect
+    ]);
+    if (page.gridKey === gridKey) {
+      renderSelection(false);
+      return;
+    }
+
+    const grid = buildGrid(state);
+    const isReady = grid.status === "ready";
+    const pane = byId("size-table");
+    page.gridKey = gridKey;
+    page.grid = isReady ? grid : null;
+    page.gridMetric = metric;
+
+    pane.textContent = "";
+    pane.scrollTop = 0;
+    pane.scrollLeft = 0;
+    byId("export-csv").disabled = !isReady;
+    byId("legend").hidden = !isReady;
+    byId("legend-target").hidden = target === null;
+    byId("grid-title").textContent = isReady
+      ? `Sizes for ${formatAirflow(positiveOrNull(state.airflow))} CFM`
+      : "Sizes";
+
+    if (!isReady) {
+      byId("grid-subtitle").textContent = "";
+      const message = makeElement("p", "empty-message", grid.message);
+      message.classList.toggle("is-error", grid.status === "error");
+      pane.appendChild(message);
+      return;
+    }
+
+    const count = (grid.rows || grid.cells).length;
+    byId("grid-subtitle").textContent =
+      `${count} ${count === 1 ? "size" : "sizes"} \u00b7 ` +
+      (state.shape === "round"
+        ? "Click a row to choose it"
+        : `${METRICS[metric].label}, ${METRICS[metric].unit}`);
+
+    const table = state.shape === "round"
+      ? buildRoundTable(grid, metric, target)
+      : buildRectangularTable(grid, metric, target);
+    table.setAttribute("role", "grid");
+    table.setAttribute("aria-label", "Duct sizes");
+    pane.appendChild(table);
+
+    const cells = sizeCells();
+    const suggested = findSuggestedCell(cells, grid, metric, target);
+    suggested.tabIndex = 0;
+    revealCell(suggested, true);
+    renderSelection(true);
+  }
+
+  function renderSelection(center) {
+    const selectedSize = readCheckedSize(state).size;
+    const cells = sizeCells();
+    let selectedCell = null;
+    let hasCurrent = false;
+
+    cells.forEach(function (cell) {
+      const isSelected = isSameDuctSize(cell.ductSize, selectedSize);
+      const isCurrent = isSameDuctSize(cell.ductSize, state.duct);
+      const marked = cell.ductSize.shape === "round" ? cell.parentElement : cell;
+      marked.classList.toggle("is-selected", isSelected);
+      marked.classList.toggle("is-current", isCurrent);
+      cell.setAttribute("aria-selected", String(isSelected));
+      hasCurrent = hasCurrent || isCurrent;
+      if (isSelected) {
+        selectedCell = cell;
+      }
+    });
+
+    if (selectedCell) {
+      cells.forEach((cell) => { cell.tabIndex = cell === selectedCell ? 0 : -1; });
+      revealCell(selectedCell, center);
+    }
+
+    const isSelectedCurrent = isSameDuctSize(selectedSize, state.duct);
+    byId("legend-selected").hidden = !selectedCell;
+    byId("legend-selected-text").textContent = isSelectedCurrent
+      ? "Selected and current size"
+      : "Selected size";
+    byId("legend-current").hidden = !state.duct || Boolean(selectedCell && isSelectedCurrent);
+    byId("legend-current-text").textContent = hasCurrent
+      ? "Current size"
+      : "Current size is not in this table";
+  }
+
+  // ── Check a size ─────────────────────────────────────────────────
+  function addResultRow(body, label, evaluation) {
+    const row = body.insertRow();
+    const header = makeElement("th", "", "");
+    header.scope = "row";
+    header.appendChild(makeElement("span", "row-label", label));
+    header.appendChild(document.createTextNode(formatSize(evaluation.size)));
+    row.appendChild(header);
+
+    [
+      evaluation.result ? formatPressure(evaluation.result.pressureDrop) : "\u2013",
+      evaluation.result ? formatValue(evaluation.result.velocity, { maximumFractionDigits: 0 }) : "\u2013",
+      evaluation.capacity === null
+        ? "\u2013"
+        : formatValue(evaluation.capacity, { maximumFractionDigits: 0 })
+    ].forEach(function (text) {
+      row.insertCell().textContent = text;
+    });
+  }
+
+  function renderDuctTypes() {
+    const choice = getDuctTypeChoice(state);
+    const select = byId("duct-type");
+    byId("type-row").hidden = !isShapeChange(state) || !choice.options.length;
+    byId("type-prompt").textContent = `Change to ${state.shape} using duct type`;
+
+    // Rebuilding only on change keeps an open list from closing.
+    const optionsKey = JSON.stringify(choice.options);
+    if (page.typeOptionsKey !== optionsKey) {
+      page.typeOptionsKey = optionsKey;
+      select.textContent = "";
+      if (choice.options.length !== 1) {
+        select.appendChild(new Option("Choose a type\u2026", ""));
+      }
+      choice.options.forEach(function (type) {
+        select.appendChild(new Option(type.name, String(type.id)));
+      });
+    }
+    select.value = choice.chosen ? String(choice.chosen.id) : "";
+  }
+
+  function renderCheck() {
+    renderDuctTypes();
+    const check = buildCheck(state);
+    const apply = getApplyState(state);
+    const body = byId("result-rows");
+    const note = byId("check-note");
+    const target = positiveOrNull(activeCriteria(state).target);
+
+    body.textContent = "";
+    if (check.selected) {
+      addResultRow(body, check.isCurrent ? "Current" : "New", check.selected);
+    }
+    if (check.current && !check.isCurrent) {
+      addResultRow(body, "Current", check.current);
+    }
+    byId("results").hidden = !body.rows.length;
+    byId("capacity-target").textContent = target === null
+      ? "set a target"
+      : `at ${formatValue(target, { maximumFractionDigits: 4 })} ${METRICS[state.settings.metric].unit}`;
+
+    note.textContent = check.message || check.warnings.join(" ");
+    note.hidden = !note.textContent;
+    note.classList.toggle("is-warning", check.warnings.length > 0);
+
+    const selected = check.selected;
+    const result = selected && selected.result;
+    byId("detail-reynolds").textContent = result
+      ? formatValue(result.reynolds, { maximumFractionDigits: 0 })
+      : "\u2013";
+    byId("detail-friction").textContent = result ? formatFriction(result.frictionFactor) : "\u2013";
+    byId("detail-hydraulic").textContent = selected
+      ? formatDimension(selected.geometry.hydraulicDiameterIn)
+      : "\u2013";
+    byId("detail-area").textContent = selected ? formatArea(selected.geometry.areaSqFt) : "\u2013";
+
+    byId("apply-size").disabled = !apply.enabled;
+    byId("apply-reason").textContent = apply.enabled
+      ? `${formatSize(ductSize(state.duct))} \u2192 ${formatSize(selected.size)}`
+      : apply.reason;
+  }
+
+  function renderStatus() {
+    const element = byId("status");
+    const status = state.status || { status: "idle", message: "" };
+    element.textContent = status.message || "Ready";
+    element.dataset.status = status.message ? status.status : "idle";
+  }
+
+  function render() {
+    if (!page) {
+      return;
+    }
+    globalScope.clearTimeout(page.gridTimer);
+    renderInputs();
+    renderDuct();
+    renderCheck();
+    renderStatus();
+    renderGrid();
+  }
+
+  // While typing, everything but the table updates at once.
+  function renderWhileTyping() {
+    globalScope.clearTimeout(page.gridTimer);
+    renderInputs();
+    renderCheck();
+    renderStatus();
+    page.gridTimer = globalScope.setTimeout(renderGrid, GRID_DELAY_MS);
+  }
+
+  // ── User actions ─────────────────────────────────────────────────
+  // An old result should not linger beside newer inputs.
+  function clearFinishedStatus() {
+    if (!state.pendingAction) {
+      state.status = null;
+    }
+  }
+
+  function chooseCell(cell) {
+    setCheckedSize(state, cell.ductSize);
+    clearFinishedStatus();
+    render();
+    cell.focus({ preventScroll: true });
+  }
+
+  function handleTableClick(event) {
+    const row = event.target.closest("tbody tr");
+    const cell = event.target.closest(".size-cell") ||
+      (state.shape === "round" && row ? row.querySelector(".size-cell") : null);
+    if (cell) {
+      chooseCell(cell);
+    }
+  }
+
+  // Arrow keys move between sizes, so Tab can leave the table in one press.
+  function handleTableKey(event) {
+    const cell = event.target.closest(".size-cell");
+    if (!cell) {
+      return;
+    }
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      chooseCell(cell);
+      return;
+    }
+
+    const step = {
+      ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1]
+    }[event.key];
+    if (!step) {
+      return;
+    }
+    event.preventDefault();
+
+    const rows = Array.from(cell.closest("tbody").rows);
+    let rowIndex = rows.indexOf(cell.parentElement) + step[0];
+    let columnIndex = cell.cellIndex + step[1];
+    while (rows[rowIndex] && rows[rowIndex].cells[columnIndex]) {
+      const next = rows[rowIndex].cells[columnIndex];
+      if (next.classList.contains("size-cell")) {
+        cell.tabIndex = -1;
+        next.tabIndex = 0;
+        next.focus({ preventScroll: true });
+        revealCell(next, false);
+        return;
+      }
+      rowIndex += step[0];
+      columnIndex += step[1];
+    }
+  }
+
+  function exportCsv() {
+    if (!page.grid) {
+      return;
+    }
+    const blob = new Blob([buildCsv(page.grid, page.gridMetric)], { type: "text/csv" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "ductulator.csv";
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function postRevitMessage(message) {
+    const webview = globalScope.chrome && globalScope.chrome.webview;
+    if (!webview || typeof webview.postMessage !== "function") {
+      return false;
+    }
+    webview.postMessage(JSON.stringify(message));
+    return true;
+  }
+
+  function sendToRevit(action, busyMessage, message) {
+    if (postRevitMessage(message)) {
+      state.pendingAction = action;
+      state.status = { status: "busy", message: busyMessage };
+    } else {
+      state.status = { status: "error", message: "Revit isn't connected. Open this tool from the FFE tab in Revit." };
+    }
+    render();
+  }
+
+  function requestDuctSelection() {
+    sendToRevit("select", "Pick one rigid duct in Revit, or press Esc to cancel.", { type: "selectDuct" });
+  }
+
+  function applyCheckedSize() {
+    const apply = getApplyState(state);
+    if (apply.enabled) {
+      sendToRevit("apply", "Applying the new size in Revit\u2026", {
+        type: "applyDuctSize",
+        payload: apply.payload
+      });
+    }
+  }
+
+  function initPage() {
+    page = { grid: null, gridMetric: null, gridKey: null, gridTimer: null, typeOptionsKey: null };
+    state.settings = mergeSettings(readSavedSettings());
+
+    Object.keys(FIELDS).forEach(function (id) {
+      byId(id).addEventListener("input", function (event) {
+        FIELDS[id].write(event.target.value);
+        clearFinishedStatus();
+        if (FIELDS[id].isSetting) {
+          saveSettings();
+        }
+        renderWhileTyping();
+      });
+    });
+
+    document.querySelectorAll('input[name="shape"]').forEach(function (input) {
+      input.addEventListener("change", function () {
+        state.shape = input.value;
+        clearFinishedStatus();
+        render();
+      });
+    });
+    document.querySelectorAll('input[name="metric"]').forEach(function (input) {
+      input.addEventListener("change", function () {
+        state.settings.metric = input.value;
+        saveSettings();
+        render();
+      });
+    });
+
+    document.querySelectorAll("form").forEach(function (form) {
+      form.addEventListener("submit", (event) => event.preventDefault());
+    });
+    byId("duct-type").addEventListener("change", function (event) {
+      state.ductTypeIds[state.shape] = event.target.value;
+      clearFinishedStatus();
+      render();
+    });
+    byId("reset-settings").addEventListener("click", function () {
+      state.settings = defaultSettings();
+      saveSettings();
+      render();
+    });
+    byId("size-table").addEventListener("click", handleTableClick);
+    byId("size-table").addEventListener("keydown", handleTableKey);
+    // Opening Details or resizing the window shrinks the table pane.
+    new ResizeObserver(function () {
+      const selected = byId("size-table").querySelector('.size-cell[aria-selected="true"]');
+      if (selected) {
+        revealCell(selected, false);
+      }
+    }).observe(byId("size-table"));
+    byId("export-csv").addEventListener("click", exportCsv);
+    byId("select-duct").addEventListener("click", requestDuctSelection);
+    byId("apply-size").addEventListener("click", applyCheckedSize);
+
+    render();
+    postRevitMessage({ type: "appReady" });
+  }
+
+  // ── Calls from script.py ─────────────────────────────────────────
   if (globalScope) {
     globalScope.ffeRevit = {
-      loadDuct: loadRevitDuct,
-      setStatus: setRevitStatus,
-      handleBridgeResult: handleResizeResult,
-      handleResizeResult
+      loadDuct: function (duct) {
+        loadDuctIntoState(state, duct);
+        render();
+      },
+      setStatus: function (status) {
+        // script.py reports progress as a warning; show it as work in progress.
+        const isProgress = state.pendingAction && status.status === "warning";
+        state.status = isProgress ? Object.assign({}, status, { status: "busy" }) : status;
+        render();
+      },
+      handleResizeResult: function (result) {
+        applyBridgeResult(state, result);
+        render();
+      }
     };
   }
 
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = api;
+    module.exports = {
+      buildGeometry,
+      computeFromFlowRate,
+      computeFromPressureDrop,
+      computeFromVelocity,
+      frictionFactor,
+      generateRectangularSolutionGrid,
+      generateRoundSolutionGrid,
+      hydraulicDiameterRectangularIn,
+      pressureDropFromVelocityMps,
+      reynoldsNumber,
+      solve,
+      solveVelocityFromPressureDrop,
+      applyBridgeResult,
+      buildCheck,
+      buildCsv,
+      buildGrid,
+      createState,
+      getApplyState,
+      loadDuctIntoState,
+      mergeSettings
+    };
   }
 
   if (globalScope && typeof globalScope.addEventListener === "function") {
-    globalScope.addEventListener("DOMContentLoaded", function () {
-      initApp();
-      initGridApp();
-      flushPendingRevitDuct();
-      notifyRevitAppReady();
-    });
+    globalScope.addEventListener("DOMContentLoaded", initPage);
   }
 })(typeof window !== "undefined" ? window : globalThis);
