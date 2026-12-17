@@ -32,41 +32,46 @@
           </div>
         </fieldset>
 
-        <fieldset class="field">
-          <legend>Size by</legend>
+        <div class="field">
+          <label for="service">Duct service</label>
+          <select id="service" aria-describedby="service-note"></select>
+          <p id="service-note" class="field-note"></p>
+        </div>
+
+        <div class="field">
+          <label for="max-velocity">Max velocity</label>
+          <div class="control">
+            <input id="max-velocity" type="number" min="0" step="50" autocomplete="off" />
+            <span class="unit">fpm</span>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="max-friction">Max friction</label>
+          <div class="control">
+            <input id="max-friction" type="number" min="0" step="0.01" autocomplete="off" />
+            <span class="unit">in. w.c./100 ft</span>
+          </div>
+          <p id="limits-standard" class="field-note">From VA Table 3-3. Both limits apply.</p>
+          <p id="limits-changed" class="field-note is-warning" hidden>
+            Changed from VA Table 3-3.
+            <button type="button" id="restore-limits" class="link-button">Restore</button>
+          </p>
+        </div>
+
+        <fieldset class="field" data-shape="rectangular">
+          <legend>Show in table</legend>
           <div class="segmented">
             <label><input type="radio" name="metric" value="pressure_drop" checked /><span>Friction</span></label>
             <label><input type="radio" name="metric" value="velocity" /><span>Velocity</span></label>
           </div>
         </fieldset>
 
-        <div class="field">
-          <label for="target">Target <span data-metric-name></span></label>
-          <div class="control">
-            <input id="target" type="number" min="0" autocomplete="off" />
-            <span class="unit" data-metric-unit></span>
-          </div>
-        </div>
-
         <details class="limits">
           <summary>
-            <span>Limits</span>
+            <span>Size limits</span>
             <span id="limits-summary" class="limits-summary"></span>
           </summary>
-          <div class="field">
-            <label for="limit-min">Minimum <span data-metric-name></span></label>
-            <div class="control">
-              <input id="limit-min" type="number" min="0" autocomplete="off" />
-              <span class="unit" data-metric-unit></span>
-            </div>
-          </div>
-          <div class="field">
-            <label for="limit-max">Maximum <span data-metric-name></span></label>
-            <div class="control">
-              <input id="limit-max" type="number" min="0" autocomplete="off" />
-              <span class="unit" data-metric-unit></span>
-            </div>
-          </div>
           <div class="field">
             <label for="max-size">Largest size</label>
             <div class="control">
@@ -81,9 +86,8 @@
               <span class="unit">: 1</span>
             </div>
           </div>
+          <button type="button" id="reset-sizes" class="button button--quiet">Reset size limits</button>
         </details>
-
-        <button type="button" id="reset-settings" class="button button--quiet">Reset target and limits</button>
       </form>
 
       <div class="results-column">
@@ -95,7 +99,8 @@
           </div>
           <div id="size-table" class="size-pane"></div>
           <div id="legend" class="legend" hidden>
-            <span id="legend-target"><i class="swatch swatch--target"></i>Darker is closer to target</span>
+            <span><i class="swatch swatch--use"></i>Darker is closer to a limit</span>
+            <span id="legend-over"><i class="swatch swatch--over">0.1</i>Over a limit</span>
             <span id="legend-selected"><i class="swatch swatch--selected"></i><span id="legend-selected-text">Selected size</span></span>
             <span id="legend-current"><i class="swatch swatch--current"></i><span id="legend-current-text">Current size</span></span>
           </div>
@@ -129,9 +134,9 @@
             <thead>
               <tr>
                 <th scope="col">Size</th>
-                <th scope="col">Friction <small>in. w.c./100 ft</small></th>
-                <th scope="col">Velocity <small>fpm</small></th>
-                <th scope="col">Capacity, CFM <small id="capacity-target"></small></th>
+                <th scope="col">Friction <small id="friction-limit"></small></th>
+                <th scope="col">Velocity, fpm <small id="velocity-limit"></small></th>
+                <th scope="col">Capacity, CFM</th>
               </tr>
             </thead>
             <tbody id="result-rows"></tbody>

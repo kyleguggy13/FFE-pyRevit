@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 __title__     = "Ductulator"
-__version__   = "Version = v1.1"
+__version__   = "Version = v1.2"
 __persistentengine__ = True
-__doc__       = """Version = v1.1
+__doc__       = """Version = v1.2
 Date    = 12.17.2026
 ______________________________________________________________
 Description:
@@ -10,7 +10,8 @@ Description:
    a selected duct, and applies size and shape changes back to Revit.
 ______________________________________________________________
 How-to:
--> Pick one rigid duct, choose or type a size, then Apply to Revit.
+-> Pick one rigid duct and confirm its duct service, which sets the VA limits.
+-> Choose or type a size, then Apply to Revit.
 -> To change shape, also choose the duct type to use.
 ______________________________________________________________
 Last update:
@@ -20,6 +21,7 @@ Last update:
 - [05.11.2026] - v1.0 FINALIZED MVP RELEASE
 - [12.17.2026] - v1.1 COMBINED CALCULATOR AND DUCTULATOR INTO ONE WORKSPACE
 - [12.17.2026] - v1.1 ADDED CHANGING DUCTS BETWEEN ROUND AND RECTANGULAR
+- [12.17.2026] - v1.2 ADDED VA DUCT SIZING CRITERIA (TABLE 3-3)
 ______________________________________________________________
 Author: Kyle Guggenheim"""
 
@@ -47,12 +49,13 @@ from Autodesk.Revit.DB import (
     ConnectorProfileType,
     ElementId,
     FilteredElementCollector,
+    FlowDirectionType,
     Transaction,
     TransactionStatus,
     UnitTypeId,
     UnitUtils,
 )
-from Autodesk.Revit.DB.Mechanical import DuctType
+from Autodesk.Revit.DB.Mechanical import DuctSystemType, DuctType
 from Autodesk.Revit.Exceptions import OperationCanceledException
 from Autodesk.Revit.UI import ExternalEvent, IExternalEventHandler
 from Autodesk.Revit.UI.Selection import ISelectionFilter, ObjectType
@@ -310,6 +313,67 @@ def get_duct_types():
     return sorted(duct_types, key=lambda item: item["name"].lower())
 
 
+def is_category(element, built_in_category):
+    try:
+        return element_id_value(element.Category.Id) == element_id_value(ElementId(built_in_category))
+    except:
+        return False
+
+
+def supplies_system(element, mep_system):
+    """Return True when equipment blows air into the system, as an AHU does."""
+    try:
+        connectors = list(element.MEPModel.ConnectorManager.Connectors)
+    except:
+        return False
+
+    system_id = get_element_id_value(mep_system)
+    for connector in connectors:
+        try:
+            if (get_element_id_value(connector.MEPSystem) == system_id
+                    and connector.Direction == FlowDirectionType.Out):
+                return True
+        except:
+            pass  # Piping and electrical connectors do not support these members.
+    return False
+
+
+def suggest_duct_service(element):
+    """Suggest the VA Table 3-3 service from what the duct's system feeds.
+
+    Returns a service key, or None when Revit gives no basis for one, and the
+    reason. Revit splits supply systems at VAVs, so a system that feeds only
+    equipment is upstream of them. A mixed system gets the stricter service,
+    because the duct's own position is not traced.
+    """
+    unknown = None, "Not detected from Revit. Choose the service."
+    try:
+        mep_system = element.MEPSystem
+        system_type = mep_system.SystemType
+        if system_type == DuctSystemType.ReturnAir:
+            return "low", "this is a return air system."
+        if system_type == DuctSystemType.ExhaustAir:
+            return "low", "this is an exhaust air system."
+        if system_type != DuctSystemType.SupplyAir:
+            return unknown
+        terminals = list(mep_system.Elements)
+    except:
+        return unknown
+
+    feeds_diffusers = any(is_category(item, BuiltInCategory.OST_DuctTerminal) for item in terminals)
+    feeds_equipment = any(
+        is_category(item, BuiltInCategory.OST_MechanicalEquipment) and not supplies_system(item, mep_system)
+        for item in terminals
+    )
+    if feeds_diffusers and feeds_equipment:
+        return "low", "this supply system feeds both equipment and diffusers. Confirm this duct's service."
+    if feeds_equipment:
+        return "medium", "this supply system feeds only equipment, such as VAVs."
+    if feeds_diffusers:
+        return "low", "this supply system feeds only diffusers."
+    return unknown
+
+
 def read_duct_data(element):
     if not is_duct_curve_element(element):
         raise Exception("Select a rigid duct. Flex ducts and fittings are not supported.")
@@ -343,6 +407,7 @@ def read_duct_data(element):
     )
 
     system_name, system_type = get_system_context(element)
+    service, service_reason = suggest_duct_service(element)
 
     data = {
         "elementId": get_element_id_value(element),
@@ -350,6 +415,8 @@ def read_duct_data(element):
         "category": "Ducts",
         "systemName": system_name,
         "systemType": system_type,
+        "service": service,
+        "serviceReason": service_reason,
         "shape": shape,
         "sizeText": lookup_parameter_string(element, "Size"),
         "flowCfm": flow_cfm,

@@ -41,44 +41,110 @@ test('calculations match v1.0', () => {
   const rectangular = app.buildCheck(state).selected;
   near(rectangular.result.velocity, 1200);
   near(rectangular.result.pressureDrop, 0.13497920453100407);
-  near(rectangular.capacity, 1512.9042166755844);
+  near(rectangular.capacity.airflow, 1512.9042166755844);
 
   const round = app.buildCheck(stateWith(roundDuct())).selected;
   near(round.result.velocity, 1870.882596345545);
   near(round.result.pressureDrop, 0.3405892216469363);
-  near(round.capacity, 927.3153508413018);
+  near(round.capacity.airflow, 927.3153508413018);
 });
 
-test('friction and velocity keep separate targets and limits', () => {
+test('services carry the VA Table 3-3 limits', () => {
+  const limits = Object.entries(app.SERVICES).map(([key, value]) => [key, value.velocity, value.friction]);
+  assert.deepEqual(limits, [['low', 1500, 0.08], ['medium', 2500, 0.2], ['transfer', 750, 0.04]]);
+});
+
+test('the table passes only sizes that meet both limits', () => {
+  for (const [service, airflow] of [['low', 2000], ['low', 40000], ['medium', 12000], ['transfer', 900]]) {
+    for (const shape of ['round', 'rectangular']) {
+      const state = app.createState(null);
+      Object.assign(state, { service, shape, airflow: String(airflow) });
+      const { velocity, friction } = app.SERVICES[service];
+      const grid = app.buildGrid(state);
+      const options = grid.rows || grid.cells;
+      for (const option of options) {
+        const passes = option.velocity <= velocity && option.pressureDrop <= friction;
+        assert.equal(option.isOver, !passes);
+      }
+      assert.equal(grid.passingCount, options.filter(option => !option.isOver).length);
+      assert.ok(grid.passingCount > 0);
+    }
+  }
+});
+
+test('either limit can govern', () => {
+  const state = app.createState(null);
+  Object.assign(state, { airflow: '2000', size: { diameter: '', width: '20', height: '12' } });
+  let checked = app.buildCheck(state).selected;
+  assert.equal(checked.use.governs, 'friction');
+  assert.equal(checked.capacity.governs, 'friction');
+
+  Object.assign(state, { airflow: '30000', size: { diameter: '', width: '60', height: '40' } });
+  checked = app.buildCheck(state).selected;
+  assert.equal(checked.use.governs, 'velocity');
+  assert.equal(checked.capacity.governs, 'velocity');
+  near(checked.capacity.airflow, 1500 * 60 * 40 / 144);
+});
+
+test('a size exactly at the limit passes', () => {
+  const state = app.createState(null);
+  Object.assign(state, { airflow: '3000', size: { diameter: '', width: '24', height: '12' } });
+  state.limits.low.friction = '1';
+  const check = app.buildCheck(state);
+  assert.equal(check.selected.result.velocity, 1500);
+  assert.deepEqual(check.warnings, []);
+  assert.equal(app.buildGrid(state).cells.find(c => c.widthIn === 24 && c.heightIn === 12).isOver, false);
+});
+
+test('an over-limit size warns but can still be applied', () => {
   const state = stateWith(rectangularDuct());
-  assert.equal(app.buildGrid(state).status, 'ready');
-  state.settings.metric = 'velocity';
-  const grid = app.buildGrid(state);
-  assert.equal(grid.status, 'ready');
-  assert.ok(grid.cells.every(cell => cell.velocity >= 400 && cell.velocity <= 2000));
-  near(app.buildCheck(state).selected.capacity, 2000);
+  state.airflow = '3000';
+  state.size.width = '20';
+  const text = app.buildCheck(state).warnings.join(' ');
+  assert.match(text, /Velocity 1,800 fpm is over the 1,500 fpm limit\./);
+  assert.match(text, /Friction 0\.\d+ is over the 0\.08 limit\. Review deviations with the VA\./);
+  assert.equal(app.getApplyState(state).enabled, true);
 });
 
-test('capacity at target needs no airflow', () => {
+test('capacity needs no airflow, but does need both limits', () => {
   const state = app.createState(null);
   Object.assign(state.size, { width: '20', height: '12' });
-  const check = app.buildCheck(state);
-  assert.equal(check.selected.result, null);
-  near(check.selected.capacity, 1512.9042166755844);
-  state.settings.criteria.pressure_drop.target = '';
+  assert.equal(app.buildCheck(state).selected.result, null);
+  near(app.buildCheck(state).selected.capacity.airflow, 1512.9042166755844);
+  state.limits.low.velocity = '';
   assert.equal(app.buildCheck(state).selected.capacity, null);
 });
 
-test('saved settings restore usable values and ignore the rest', () => {
-  const restored = app.mergeSettings({
+test('very low airflow still shows the smallest passing size', () => {
+  const state = app.createState(null);
+  Object.assign(state, { shape: 'round', airflow: '10' });
+  assert.deepEqual(app.buildGrid(state).rows.map(row => row.diameterIn), [4]);
+});
+
+test('altered limits stay with their service and are never saved', () => {
+  const state = stateWith({ ...rectangularDuct(), service: 'medium' });
+  assert.equal(state.service, 'medium');
+  state.limits.medium.velocity = '3000';
+  assert.equal(app.areLimitsChanged(state), true);
+  app.loadDuctIntoState(state, { ...rectangularDuct(), service: 'low' });
+  assert.equal(state.service, 'low');
+  assert.equal(app.areLimitsChanged(state), false);
+  state.service = 'medium';
+  assert.equal(state.limits.medium.velocity, '3000');
+  assert.equal(JSON.stringify(app.mergeSettings(state.settings)).includes('3000'), false);
+});
+
+test('a duct with no usable suggestion starts as low pressure', () => {
+  for (const service of [null, undefined, 'toString']) {
+    assert.equal(stateWith({ ...rectangularDuct(), service }).service, 'low');
+  }
+});
+
+test('saved settings restore usable values and ignore old targets', () => {
+  assert.deepEqual(app.mergeSettings({
     metric: 'velocity', maxSize: '60', maxAspect: '0.5',
-    criteria: { velocity: { target: '900', min: '', max: '-5' } }
-  });
-  assert.equal(restored.metric, 'velocity');
-  assert.equal(restored.maxSize, '60');
-  assert.equal(restored.maxAspect, '4');
-  assert.deepEqual(restored.criteria.velocity, { target: '900', min: '400', max: '2000' });
-  assert.equal(restored.criteria.pressure_drop.target, '0.08');
+    criteria: { velocity: { target: '900', min: '400', max: '2000' } }
+  }), { metric: 'velocity', maxSize: '60', maxAspect: '4' });
   for (const bad of [null, 'text', { metric: 'toString' }]) {
     assert.deepEqual(app.mergeSettings(bad), app.mergeSettings(null));
   }
@@ -93,8 +159,8 @@ test('table explains missing, invalid, and unmatched inputs', () => {
   state.settings.maxSize = '6';
   assert.equal(app.buildGrid(state).status, 'empty');
   state.settings.maxSize = '120';
-  state.settings.criteria.pressure_drop.min = '0.5';
-  assert.match(app.buildGrid(state).message, /minimum friction is higher/);
+  state.limits.low.friction = '';
+  assert.match(app.buildGrid(state).message, /maximum friction/);
 });
 
 test('apply explains why it is unavailable', () => {
@@ -168,36 +234,44 @@ test('apply, cancel, and failure keep what the user typed', () => {
     const state = stateWith(rectangularDuct());
     state.airflow = '2400';
     state.size.width = '20';
-    state.settings.criteria.pressure_drop.target = '0.1';
+    state.limits.low.friction = '0.1';
+    state.service = 'transfer';
     state.pendingAction = name === 'cancel' ? 'select' : 'apply';
     app.applyBridgeResult(state, result);
     assert.equal(state.pendingAction, null);
     assert.equal(state.airflow, '2400');
     assert.equal(state.size.width, '20');
-    assert.equal(state.settings.criteria.pressure_drop.target, '0.1');
+    assert.equal(state.limits.low.friction, '0.1');
+    assert.equal(state.service, 'transfer');
     assert.equal(state.status.message, result.message);
     assert.equal(state.duct.widthIn, name === 'apply' ? 20 : 24);
   }
 });
 
-test('selecting another duct reloads size and airflow but not the target', () => {
+test('selecting another duct reloads size and airflow but not altered limits', () => {
   const state = stateWith(rectangularDuct());
-  state.settings.criteria.pressure_drop.target = '0.1';
+  state.limits.low.friction = '0.1';
   state.pendingAction = 'select';
   app.applyBridgeResult(state, { status: 'ready', message: 'Loaded', duct: { ...roundDuct(), flowCfm: 0 } });
   assert.equal(state.shape, 'round');
   assert.equal(state.size.diameter, '14');
   assert.equal(state.airflow, '');
-  assert.equal(state.settings.criteria.pressure_drop.target, '0.1');
+  assert.equal(state.limits.low.friction, '0.1');
   assert.match(state.status.message, /no airflow/);
 });
 
-test('CSV exports both table shapes', () => {
+test('CSV exports only sizes within both limits', () => {
   const state = stateWith(roundDuct());
-  state.settings.criteria.pressure_drop.max = '1';
-  assert.match(app.buildCsv(app.buildGrid(state), 'pressure_drop'), /\n14,1\.0690,1870\.9,0\.3406,/);
-  const rectangular = app.buildCsv(app.buildGrid(stateWith(rectangularDuct())), 'pressure_drop');
-  assert.match(rectangular, /^Height \(in\),W=/);
+  const round = app.buildCsv(app.buildGrid(state), 'pressure_drop').split('\n');
+  assert.ok(app.buildGrid(state).rows.some(row => row.isOver));
+  assert.equal(round.length - 1, app.buildGrid(state).passingCount);
+  assert.ok(round.slice(1).every(line => Number(line.split(',')[3]) <= 0.08));
+
+  const grid = app.buildGrid(stateWith(rectangularDuct()));
+  const values = app.buildCsv(grid, 'pressure_drop').split('\n').slice(1)
+    .flatMap(line => line.split(',').slice(1)).filter(Boolean).map(Number);
+  assert.equal(values.length, grid.passingCount);
+  assert.ok(values.every(value => value <= 0.08));
 });
 
 test('page has every element the script looks up, and no missing files', () => {

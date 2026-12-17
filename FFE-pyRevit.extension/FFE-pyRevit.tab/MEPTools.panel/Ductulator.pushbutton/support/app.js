@@ -612,6 +612,14 @@
     return formatValue(Number(value), { maximumFractionDigits: 1 });
   }
 
+  function formatWhole(value) {
+    return formatValue(value, { maximumFractionDigits: 0 });
+  }
+
+  function formatLimit(value) {
+    return formatValue(value, { maximumFractionDigits: 4 });
+  }
+
   // Table cells use three decimals to keep the matrix narrow.
   function formatCellPressure(value) {
     const digits = value < 0.01 ? 4 : 3;
@@ -622,22 +630,50 @@
   const SETTINGS_KEY = "ffe.ductulator.settings.v1";
 
   const METRICS = {
-    pressure_drop: { label: "Friction", unit: "in. w.c./100 ft", step: "0.01" },
-    velocity: { label: "Velocity", unit: "fpm", step: "50" }
+    pressure_drop: { label: "Friction", unit: "in. w.c./100 ft" },
+    velocity: { label: "Velocity", unit: "fpm" }
   };
 
-  // Each metric owns its target and limits, because a friction limit such as
-  // 0.2 is meaningless as a velocity.
+  // VA Table 3-3, Duct Sizing Criteria. Both maximums apply to every duct.
+  const SERVICES = {
+    low: {
+      label: "Low pressure",
+      use: "Supply, return, relief and exhaust. Supply downstream of VAVs and CAVs.",
+      velocity: 1500,
+      friction: 0.08
+    },
+    medium: {
+      label: "Medium/high pressure",
+      use: "Supply upstream of VAVs and CAVs.",
+      velocity: 2500,
+      friction: 0.2
+    },
+    transfer: {
+      label: "Transfer air",
+      use: "Transfer air ducts.",
+      velocity: 750,
+      friction: 0.04
+    }
+  };
+
+  // "Limit use" is a size's velocity or friction as a fraction of its maximum.
+  const LIMIT_TOLERANCE = 1e-9;
+  const LEAST_USE_SHOWN = 0.25;
+  const MOST_USE_SHOWN = 1.5;
+
+  function vaLimits() {
+    const limits = {};
+    Object.keys(SERVICES).forEach(function (service) {
+      limits[service] = {
+        velocity: String(SERVICES[service].velocity),
+        friction: String(SERVICES[service].friction)
+      };
+    });
+    return limits;
+  }
+
   function defaultSettings() {
-    return {
-      metric: "pressure_drop",
-      criteria: {
-        pressure_drop: { target: "0.08", min: "0.01", max: "0.2" },
-        velocity: { target: "1000", min: "400", max: "2000" }
-      },
-      maxSize: "120",
-      maxAspect: "4"
-    };
+    return { metric: "pressure_drop", maxSize: "120", maxAspect: "4" };
   }
 
   // Keeps only usable saved values, so a half-typed entry never comes back.
@@ -650,16 +686,6 @@
     if (Object.prototype.hasOwnProperty.call(METRICS, saved.metric)) {
       settings.metric = saved.metric;
     }
-
-    Object.keys(METRICS).forEach(function (metric) {
-      const source = (saved.criteria && saved.criteria[metric]) || {};
-      ["target", "min", "max"].forEach(function (key) {
-        const parsed = parseOptionalPositive(source[key]);
-        if (parsed.provided && parsed.valid) {
-          settings.criteria[metric][key] = String(source[key]);
-        }
-      });
-    });
 
     const maxSize = parseOptionalPositive(saved.maxSize);
     if (maxSize.provided && maxSize.valid) {
@@ -675,10 +701,13 @@
   }
 
   // Field values stay as typed text; they are parsed only when calculating.
+  // Limits are not saved, so an altered limit never carries into another session.
   function createState(savedSettings) {
     return {
       shape: "rectangular",
       airflow: "",
+      service: "low",
+      limits: vaLimits(),
       settings: mergeSettings(savedSettings),
       size: { diameter: "", width: "", height: "" },
       duct: null,
@@ -723,7 +752,8 @@
     return isFiniteNumber(duct.flowCfm) && Number(duct.flowCfm) > 0;
   }
 
-  // A newly selected duct replaces the job inputs but not the design criteria.
+  // A newly selected duct replaces the job inputs and takes its suggested service.
+  // Limits altered for a service stay altered.
   function loadDuctIntoState(state, duct) {
     state.duct = duct || null;
     if (!duct) {
@@ -731,6 +761,9 @@
     }
 
     state.shape = duct.shape;
+    state.service = Object.prototype.hasOwnProperty.call(SERVICES, duct.service)
+      ? duct.service
+      : "low";
     state.airflow = hasRevitAirflow(duct)
       ? String(Number(Number(duct.flowCfm).toFixed(1)))
       : "";
@@ -769,8 +802,8 @@
   }
 
   // ── Derived values ───────────────────────────────────────────────
-  function activeCriteria(state) {
-    return state.settings.criteria[state.settings.metric];
+  function activeLimits(state) {
+    return state.limits[state.service];
   }
 
   function positiveOrNull(rawValue) {
@@ -778,12 +811,38 @@
     return parsed.provided && parsed.valid ? parsed.value : null;
   }
 
-  function buildGrid(state) {
-    const metric = state.settings.metric;
-    const criteria = activeCriteria(state);
-    const metricName = METRICS[metric].label.toLowerCase();
-    const airflow = parseOptionalPositive(state.airflow);
+  function readLimits(state) {
+    const limits = activeLimits(state);
+    const velocity = positiveOrNull(limits.velocity);
+    const friction = positiveOrNull(limits.friction);
+    return velocity === null || friction === null ? null : { velocity, friction };
+  }
 
+  function areLimitsChanged(state) {
+    const limits = activeLimits(state);
+    const standard = SERVICES[state.service];
+    return Number(limits.velocity) !== standard.velocity ||
+      Number(limits.friction) !== standard.friction;
+  }
+
+  // The limit with the higher use governs; a duct passes only if both do.
+  function measureLimitUse(result, limits) {
+    const velocity = result.velocity / limits.velocity;
+    const friction = result.pressureDrop / limits.friction;
+    return {
+      velocity,
+      friction,
+      highest: Math.max(velocity, friction),
+      governs: velocity > friction ? "velocity" : "friction"
+    };
+  }
+
+  function isOverLimit(use) {
+    return use > 1 + LIMIT_TOLERANCE;
+  }
+
+  function buildGrid(state) {
+    const airflow = parseOptionalPositive(state.airflow);
     if (!airflow.provided) {
       return { status: "idle", message: "Enter an airflow to see the sizes that work." };
     }
@@ -791,38 +850,61 @@
       return { status: "error", message: "Airflow must be greater than zero." };
     }
 
-    const min = positiveOrNull(criteria.min);
-    const max = positiveOrNull(criteria.max);
+    const limits = readLimits(state);
+    if (!limits) {
+      return { status: "error", message: "Enter a maximum velocity and a maximum friction greater than zero." };
+    }
     const maxSize = positiveOrNull(state.settings.maxSize);
-    if (min === null || max === null) {
-      return { status: "error", message: `Under Limits, enter a minimum and maximum ${metricName} greater than zero.` };
-    }
-    if (min > max) {
-      return { status: "error", message: `Under Limits, minimum ${metricName} is higher than the maximum.` };
-    }
     if (maxSize === null) {
-      return { status: "error", message: "Under Limits, enter a largest size greater than zero." };
+      return { status: "error", message: "Under Size limits, enter a largest size greater than zero." };
     }
 
+    // The generators filter by one metric only, so ask for every size and
+    // filter by both limits here.
     let grid;
     if (state.shape === "round") {
-      grid = generateRoundSolutionGrid(airflow.value, metric, maxSize, min, max);
+      grid = generateRoundSolutionGrid(airflow.value, "velocity", maxSize, 0, Infinity);
     } else {
       const maxAspect = parseOptionalAspectRatio(state.settings.maxAspect);
       if (!maxAspect.provided || !maxAspect.valid) {
-        return { status: "error", message: "Under Limits, enter an aspect ratio of 1 or greater." };
+        return { status: "error", message: "Under Size limits, enter an aspect ratio of 1 or greater." };
       }
-      grid = generateRectangularSolutionGrid(airflow.value, metric, maxAspect.value, maxSize, min, max);
+      grid = generateRectangularSolutionGrid(airflow.value, "velocity", maxAspect.value, maxSize, 0, Infinity);
     }
 
-    // With valid inputs, the generators only fail when nothing fits.
-    if (grid.status !== "ready") {
+    const options = (grid.rows || grid.cells).map(function (option) {
+      const use = measureLimitUse(option, limits);
+      return Object.assign({ use, isOver: isOverLimit(use.highest) }, option);
+    });
+    // At low airflow even the smallest duct can fall below the usual cutoff.
+    // Lowering the cutoff to the best passing size keeps that answer visible.
+    const bestPassing = options.reduce(function (best, option) {
+      return option.isOver ? best : Math.max(best, option.use.highest);
+    }, 0);
+    const leastUse = bestPassing > 0 ? Math.min(LEAST_USE_SHOWN, bestPassing) : LEAST_USE_SHOWN;
+    const shown = options.filter(function (option) {
+      return option.use.highest >= leastUse && option.use.highest <= MOST_USE_SHOWN;
+    });
+
+    if (!shown.length) {
       return {
         status: "empty",
-        message: `No ${state.shape} sizes carry ${formatAirflow(airflow.value)} CFM within these limits. Try a wider ${metricName} range or a larger size under Limits.`
+        message: `No ${state.shape} sizes up to ${formatInches(maxSize)} in carry ${formatAirflow(airflow.value)} CFM within these limits. Try a larger size under Size limits.`
       };
     }
-    return grid;
+    return Object.assign(
+      { status: "ready", passingCount: shown.filter((option) => !option.isOver).length },
+      state.shape === "round" ? { rows: shown } : rectangularGridFrom(shown)
+    );
+  }
+
+  function rectangularGridFrom(cells) {
+    const sortedUnique = (values) => [...new Set(values)].sort((a, b) => a - b);
+    return {
+      cells,
+      widths: sortedUnique(cells.map((cell) => cell.widthIn)),
+      heights: sortedUnique(cells.map((cell) => cell.heightIn))
+    };
   }
 
   function readCheckedSize(state) {
@@ -862,30 +944,50 @@
     };
   }
 
-  // Airflow this size carries at the target, independent of the entered airflow.
-  function capacityAtTarget(geometry, metric, target) {
-    if (target === null) {
-      return null;
-    }
+  // Airflow this size carries at one limit, independent of the entered airflow.
+  function capacityAtLimit(geometry, metric, limit) {
     const result = metric === "velocity"
-      ? computeFromVelocity(target, geometry, "")
-      : computeFromPressureDrop(target, geometry);
+      ? computeFromVelocity(limit, geometry, "")
+      : computeFromPressureDrop(limit, geometry);
     return result.error ? null : result.flowRate;
+  }
+
+  // The most airflow that meets both limits, and which limit it reaches first.
+  function capacityWithinLimits(geometry, limits) {
+    const byVelocity = capacityAtLimit(geometry, "velocity", limits.velocity);
+    const byFriction = capacityAtLimit(geometry, "pressure_drop", limits.friction);
+    if (byFriction === null || byVelocity < byFriction) {
+      return { airflow: byVelocity, governs: "velocity" };
+    }
+    return { airflow: byFriction, governs: "friction" };
   }
 
   function evaluateSize(state, size) {
     const geometry = geometryForSize(size);
     const airflow = positiveOrNull(state.airflow);
+    const limits = readLimits(state);
+    const result = airflow === null ? null : computeFromFlowRate(airflow, geometry);
     return {
       size,
       geometry,
-      result: airflow === null ? null : computeFromFlowRate(airflow, geometry),
-      capacity: capacityAtTarget(
-        geometry,
-        state.settings.metric,
-        positiveOrNull(activeCriteria(state).target)
-      )
+      result,
+      use: result && limits ? measureLimitUse(result, limits) : null,
+      capacity: limits ? capacityWithinLimits(geometry, limits) : null
     };
+  }
+
+  function describeDeviations(evaluation, limits) {
+    const deviations = [];
+    if (evaluation.use && isOverLimit(evaluation.use.velocity)) {
+      deviations.push(`Velocity ${formatWhole(evaluation.result.velocity)} fpm is over the ${formatWhole(limits.velocity)} fpm limit.`);
+    }
+    if (evaluation.use && isOverLimit(evaluation.use.friction)) {
+      deviations.push(`Friction ${formatPressure(evaluation.result.pressureDrop)} is over the ${formatLimit(limits.friction)} limit.`);
+    }
+    if (deviations.length) {
+      deviations.push("Review deviations with the VA.");
+    }
+    return deviations;
   }
 
   function buildCheck(state) {
@@ -901,6 +1003,8 @@
     if (!check.selected) {
       return check;
     }
+
+    check.warnings.push(...describeDeviations(check.selected, readLimits(state)));
 
     const maxAspect = parseOptionalAspectRatio(state.settings.maxAspect);
     if (checked.size.shape === "rectangular" && maxAspect.provided && maxAspect.valid) {
@@ -982,11 +1086,12 @@
     };
   }
 
+  // Exports only the sizes that meet both limits.
   function buildCsv(grid, metric) {
     const lines = [];
     if (grid.rows) {
       lines.push("Diameter (in),Area (ft2),Velocity (fpm),Pressure Drop (in.wc/100'),Reynolds,Friction Factor");
-      grid.rows.forEach(function (row) {
+      grid.rows.filter((row) => !row.isOver).forEach(function (row) {
         lines.push([
           row.diameterIn,
           row.areaSqFt.toFixed(4),
@@ -1001,10 +1106,11 @@
 
     const isVelocity = metric === "velocity";
     const unit = isVelocity ? "fpm" : "in.wc/100'";
-    const cellMap = mapCells(grid.cells);
-    lines.push("Height (in)," + grid.widths.map((width) => `W=${width} (${unit})`).join(","));
-    grid.heights.forEach(function (height) {
-      lines.push([height].concat(grid.widths.map(function (width) {
+    const passing = rectangularGridFrom(grid.cells.filter((cell) => !cell.isOver));
+    const cellMap = mapCells(passing.cells);
+    lines.push("Height (in)," + passing.widths.map((width) => `W=${width} (${unit})`).join(","));
+    passing.heights.forEach(function (height) {
+      lines.push([height].concat(passing.widths.map(function (width) {
         const cell = cellMap.get(width + "," + height);
         if (!cell) {
           return "";
@@ -1062,9 +1168,8 @@
   // Maps each text field to the state value it edits.
   const FIELDS = {
     airflow: { read: () => state.airflow, write: (value) => { state.airflow = value; } },
-    target: criteriaField("target"),
-    "limit-min": criteriaField("min"),
-    "limit-max": criteriaField("max"),
+    "max-velocity": limitField("velocity"),
+    "max-friction": limitField("friction"),
     "max-size": settingField("maxSize"),
     "max-aspect": settingField("maxAspect"),
     diameter: sizeField("diameter"),
@@ -1072,12 +1177,11 @@
     height: sizeField("height")
   };
 
-  function criteriaField(key) {
+  function limitField(key) {
     return {
-      isSetting: true,
-      isRequired: key !== "target",
-      read: () => activeCriteria(state)[key],
-      write: (value) => { activeCriteria(state)[key] = value; }
+      isRequired: true,
+      read: () => activeLimits(state)[key],
+      write: (value) => { activeLimits(state)[key] = value; }
     };
   }
 
@@ -1107,8 +1211,6 @@
 
   function renderInputs() {
     const settings = state.settings;
-    const metric = METRICS[settings.metric];
-    const criteria = activeCriteria(state);
 
     Object.keys(FIELDS).forEach(function (id) {
       const input = byId(id);
@@ -1128,24 +1230,32 @@
     document.querySelectorAll("[data-shape]").forEach(function (element) {
       element.hidden = element.dataset.shape !== state.shape;
     });
-    document.querySelectorAll("[data-metric-unit]").forEach(function (element) {
-      element.textContent = metric.unit;
-    });
-    document.querySelectorAll("[data-metric-name]").forEach(function (element) {
-      element.textContent = metric.label.toLowerCase();
-    });
-    ["target", "limit-min", "limit-max"].forEach(function (id) {
-      byId(id).step = metric.step;
-    });
 
-    const summary = [
-      `${criteria.min || "?"}\u2013${criteria.max || "?"}`,
-      `up to ${settings.maxSize || "?"} in`
-    ];
+    byId("service").value = state.service;
+    byId("service-note").textContent = describeService();
+    byId("limits-changed").hidden = !areLimitsChanged(state);
+    byId("limits-standard").hidden = areLimitsChanged(state);
+
+    const summary = [`Up to ${settings.maxSize || "?"} in`];
     if (state.shape === "rectangular") {
       summary.push(`${settings.maxAspect || "?"}:1`);
     }
     byId("limits-summary").textContent = summary.join(" \u00b7 ");
+  }
+
+  // Explains the suggestion while it applies, and recalls it once overridden.
+  function describeService() {
+    const duct = state.duct;
+    const service = SERVICES[state.service];
+    if (!duct || !duct.serviceReason) {
+      return service.use;
+    }
+    if (!SERVICES[duct.service]) {
+      return `${duct.serviceReason} ${service.use}`;
+    }
+    return duct.service === state.service
+      ? `Suggested: ${duct.serviceReason}`
+      : `${service.use} Revit suggested ${SERVICES[duct.service].label.toLowerCase()}: ${duct.serviceReason}`;
   }
 
   function renderDuct() {
@@ -1181,15 +1291,20 @@
     cell.ductSize = size;
   }
 
-  function paintHeat(cell, value, target) {
-    const heat = heatColor(value, target);
+  // Shades passing sizes by limit use, so the darkest are the smallest that pass.
+  function paintLimitUse(cell, option) {
+    if (option.isOver) {
+      cell.classList.add("is-over");
+      return;
+    }
+    const heat = heatColor(option.use.highest, 1);
     if (heat) {
       cell.style.background = heat.bg;
       cell.style.color = heat.text;
     }
   }
 
-  function buildRoundTable(grid, metric, target) {
+  function buildRoundTable(grid) {
     const table = makeElement("table", "size-table size-table--round");
     const headRow = table.createTHead().insertRow();
     ["Diameter (in)", "Friction (in. w.c./100 ft)", "Velocity (fpm)", "Area (ft\u00b2)"].forEach(function (text) {
@@ -1207,23 +1322,21 @@
       const area = tableRow.insertCell();
       sizeCell.textContent = row.diameterIn;
       friction.textContent = formatCellPressure(row.pressureDrop);
-      velocity.textContent = formatValue(row.velocity, { maximumFractionDigits: 0 });
+      velocity.textContent = formatWhole(row.velocity);
       area.textContent = formatValue(row.areaSqFt, { maximumFractionDigits: 2, minimumFractionDigits: 2 });
-      paintHeat(
-        metric === "velocity" ? velocity : friction,
-        metric === "velocity" ? row.velocity : row.pressureDrop,
-        target
-      );
+      // Marking the governing value shows which limit the size reaches first.
+      paintLimitUse(row.use.governs === "velocity" ? velocity : friction, row);
+      tableRow.classList.toggle("is-over-row", row.isOver);
       tagSizeCell(
         sizeCell,
         { shape: "round", diameterIn: row.diameterIn },
-        `${row.diameterIn} inch round, friction ${friction.textContent}, velocity ${velocity.textContent}`
+        `${row.diameterIn} inch round, friction ${friction.textContent}, velocity ${velocity.textContent}${row.isOver ? ", over limit" : ""}`
       );
     });
     return table;
   }
 
-  function buildRectangularTable(grid, metric, target) {
+  function buildRectangularTable(grid, metric) {
     const table = makeElement("table", "size-table size-table--rectangular");
     const headRow = table.createTHead().insertRow();
     const corner = makeElement("th", "corner", "H \u2193  W \u2192");
@@ -1251,13 +1364,13 @@
         }
         const value = metric === "velocity" ? cell.velocity : cell.pressureDrop;
         tableCell.textContent = metric === "velocity"
-          ? formatValue(value, { maximumFractionDigits: 0 })
+          ? formatWhole(value)
           : formatCellPressure(value);
-        paintHeat(tableCell, value, target);
+        paintLimitUse(tableCell, cell);
         tagSizeCell(
           tableCell,
           { shape: "rectangular", widthIn: width, heightIn: height },
-          `${width} by ${height} inches, ${METRICS[metric].label.toLowerCase()} ${tableCell.textContent}`
+          `${width} by ${height} inches, ${METRICS[metric].label.toLowerCase()} ${tableCell.textContent}${cell.isOver ? ", over limit" : ""}`
         );
       });
     });
@@ -1290,23 +1403,18 @@
     }
   }
 
-  // Finds a practical starting point: close to target, then closest to square.
-  function findSuggestedCell(cells, grid, metric, target) {
-    if (target === null) {
-      return cells[0];
-    }
-    const options = (grid.rows || grid.cells).map(function (option) {
-      const value = metric === "velocity" ? option.velocity : option.pressureDrop;
-      return {
-        option,
-        miss: Math.abs(value - target) / target,
-        aspect: grid.rows ? 1 : rectangularAspectRatio(option.widthIn, option.heightIn)
-      };
-    });
-    const closest = Math.min(...options.map((item) => item.miss));
-    const best = options
-      .filter((item) => item.miss <= closest + 0.05)
-      .sort((a, b) => a.aspect - b.aspect)[0].option;
+  // Finds a practical starting point: the passing sizes nearest the limits, then
+  // the closest to square. If nothing passes, it is the size least over.
+  function findSuggestedCell(cells, grid) {
+    const options = grid.rows || grid.cells;
+    const passing = options.filter((option) => !option.isOver);
+    const candidates = passing.length ? passing : options;
+    const miss = (option) => Math.abs(1 - option.use.highest);
+    const aspect = (option) => grid.rows ? 1 : rectangularAspectRatio(option.widthIn, option.heightIn);
+    const closest = Math.min(...candidates.map(miss));
+    const best = candidates
+      .filter((option) => miss(option) <= closest + 0.05)
+      .sort((a, b) => aspect(a) - aspect(b))[0];
     return cells.find(function (cell) {
       return grid.rows
         ? cell.ductSize.diameterIn === best.diameterIn
@@ -1316,9 +1424,8 @@
 
   function renderGrid() {
     const metric = state.settings.metric;
-    const target = positiveOrNull(activeCriteria(state).target);
     const gridKey = JSON.stringify([
-      state.shape, state.airflow, metric, activeCriteria(state),
+      state.shape, state.airflow, metric, activeLimits(state),
       state.settings.maxSize, state.settings.maxAspect
     ]);
     if (page.gridKey === gridKey) {
@@ -1336,9 +1443,10 @@
     pane.textContent = "";
     pane.scrollTop = 0;
     pane.scrollLeft = 0;
-    byId("export-csv").disabled = !isReady;
+    byId("export-csv").disabled = !isReady || !grid.passingCount;
     byId("legend").hidden = !isReady;
-    byId("legend-target").hidden = target === null;
+    byId("legend-over").hidden = !isReady ||
+      (grid.rows || grid.cells).length === grid.passingCount;
     byId("grid-title").textContent = isReady
       ? `Sizes for ${formatAirflow(positiveOrNull(state.airflow))} CFM`
       : "Sizes";
@@ -1351,22 +1459,23 @@
       return;
     }
 
-    const count = (grid.rows || grid.cells).length;
+    const count = grid.passingCount;
     byId("grid-subtitle").textContent =
-      `${count} ${count === 1 ? "size" : "sizes"} \u00b7 ` +
+      (count ? `${count} ${count === 1 ? "meets" : "meet"} both limits` : "None meet both limits") +
+      " \u00b7 " +
       (state.shape === "round"
         ? "Click a row to choose it"
         : `${METRICS[metric].label}, ${METRICS[metric].unit}`);
 
     const table = state.shape === "round"
-      ? buildRoundTable(grid, metric, target)
-      : buildRectangularTable(grid, metric, target);
+      ? buildRoundTable(grid)
+      : buildRectangularTable(grid, metric);
     table.setAttribute("role", "grid");
     table.setAttribute("aria-label", "Duct sizes");
     pane.appendChild(table);
 
     const cells = sizeCells();
-    const suggested = findSuggestedCell(cells, grid, metric, target);
+    const suggested = findSuggestedCell(cells, grid);
     suggested.tabIndex = 0;
     revealCell(suggested, true);
     renderSelection(true);
@@ -1416,15 +1525,23 @@
     header.appendChild(document.createTextNode(formatSize(evaluation.size)));
     row.appendChild(header);
 
-    [
-      evaluation.result ? formatPressure(evaluation.result.pressureDrop) : "\u2013",
-      evaluation.result ? formatValue(evaluation.result.velocity, { maximumFractionDigits: 0 }) : "\u2013",
-      evaluation.capacity === null
-        ? "\u2013"
-        : formatValue(evaluation.capacity, { maximumFractionDigits: 0 })
-    ].forEach(function (text) {
-      row.insertCell().textContent = text;
-    });
+    const { result, use, capacity } = evaluation;
+    addResultCell(row, result ? formatPressure(result.pressureDrop) : "\u2013", use && isOverLimit(use.friction));
+    addResultCell(row, result ? formatWhole(result.velocity) : "\u2013", use && isOverLimit(use.velocity));
+    const capacityCell = addResultCell(row, capacity ? formatWhole(capacity.airflow) : "\u2013", false);
+    if (capacity) {
+      capacityCell.appendChild(makeElement("small", "", ` at ${capacity.governs} limit`));
+    }
+  }
+
+  function addResultCell(row, text, isOver) {
+    const cell = row.insertCell();
+    if (isOver) {
+      cell.className = "is-over";
+      cell.appendChild(makeElement("small", "", "over "));
+    }
+    cell.appendChild(document.createTextNode(text));
+    return cell;
   }
 
   function renderDuctTypes() {
@@ -1454,7 +1571,7 @@
     const apply = getApplyState(state);
     const body = byId("result-rows");
     const note = byId("check-note");
-    const target = positiveOrNull(activeCriteria(state).target);
+    const limits = readLimits(state);
 
     body.textContent = "";
     if (check.selected) {
@@ -1464,9 +1581,8 @@
       addResultRow(body, "Current", check.current);
     }
     byId("results").hidden = !body.rows.length;
-    byId("capacity-target").textContent = target === null
-      ? "set a target"
-      : `at ${formatValue(target, { maximumFractionDigits: 4 })} ${METRICS[state.settings.metric].unit}`;
+    byId("friction-limit").textContent = limits ? `max ${formatLimit(limits.friction)}` : "";
+    byId("velocity-limit").textContent = limits ? `max ${formatWhole(limits.velocity)}` : "";
 
     note.textContent = check.message || check.warnings.join(" ");
     note.hidden = !note.textContent;
@@ -1627,6 +1743,9 @@
   function initPage() {
     page = { grid: null, gridMetric: null, gridKey: null, gridTimer: null, typeOptionsKey: null };
     state.settings = mergeSettings(readSavedSettings());
+    Object.keys(SERVICES).forEach(function (service) {
+      byId("service").appendChild(new Option(SERVICES[service].label, service));
+    });
 
     Object.keys(FIELDS).forEach(function (id) {
       byId(id).addEventListener("input", function (event) {
@@ -1662,8 +1781,20 @@
       clearFinishedStatus();
       render();
     });
-    byId("reset-settings").addEventListener("click", function () {
-      state.settings = defaultSettings();
+    byId("service").addEventListener("change", function (event) {
+      state.service = event.target.value;
+      clearFinishedStatus();
+      render();
+    });
+    byId("restore-limits").addEventListener("click", function () {
+      state.limits[state.service] = vaLimits()[state.service];
+      render();
+      byId("max-velocity").focus();
+    });
+    byId("reset-sizes").addEventListener("click", function () {
+      const defaults = defaultSettings();
+      state.settings.maxSize = defaults.maxSize;
+      state.settings.maxAspect = defaults.maxAspect;
       saveSettings();
       render();
     });
@@ -1718,7 +1849,9 @@
       reynoldsNumber,
       solve,
       solveVelocityFromPressureDrop,
+      SERVICES,
       applyBridgeResult,
+      areLimitsChanged,
       buildCheck,
       buildCsv,
       buildGrid,

@@ -9,6 +9,8 @@
   --accent: #1d5fbf;
   --accent-dark: #164a96;
   --current: #b45309;
+  --over: #5c6873;
+  --over-bg: #e9ecef;
   --error: #a61b1b;
   --error-bg: #fdecec;
   --warning: #7c3f00;
@@ -90,6 +92,20 @@ h1, h2 { font-size: 14px; font-weight: 600; white-space: nowrap; }
 
 .unit { flex: none; padding-right: 8px; color: var(--muted); white-space: nowrap; }
 
+.field-note { margin-top: 4px; color: var(--muted); font-size: 12px; }
+.field-note.is-warning { color: var(--warning); }
+
+.link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-dark);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .segmented { display: flex; }
 .segmented label { position: relative; flex: 1; cursor: pointer; }
 .segmented input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
@@ -137,7 +153,7 @@ summary { cursor: pointer; }
 .limits { margin-bottom: 8px; padding: 10px 0 0; border-top: 1px solid var(--line); }
 .limits summary { margin-bottom: 10px; font-weight: 600; }
 .limits-summary { display: block; color: var(--muted); font-weight: 400; }
-.inputs > .button--quiet { padding-left: 0; }
+.limits .button--quiet { padding-left: 0; }
 
 .results-column { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 
@@ -180,6 +196,9 @@ summary { cursor: pointer; }
 .size-table--round tbody tr:hover { background: var(--header); }
 .size-table--rectangular .size-cell:not(.is-selected, .is-current):hover { outline: 1px solid var(--ink); outline-offset: -1px; }
 
+/* Over-limit sizes stay selectable, so they are quiet rather than disabled. */
+.size-table .is-over, .size-table .is-over-row td { background: var(--over-bg); color: var(--over); font-style: italic; }
+
 /* Current is dashed and selected is solid, so they differ without color. */
 .size-table .is-current { outline: 2px dashed var(--current); outline-offset: -2px; }
 .size-table .is-selected { outline: 3px solid var(--accent); outline-offset: -3px; font-weight: 700; }
@@ -189,7 +208,8 @@ summary { cursor: pointer; }
 .legend { display: flex; flex-wrap: wrap; gap: 2px 18px; color: var(--muted); }
 .legend > span { display: inline-flex; align-items: center; gap: 6px; }
 .swatch { width: 16px; height: 12px; }
-.swatch--target { background: linear-gradient(90deg, #fff, #0f6b3a); border: 1px solid var(--line); }
+.swatch--over { width: auto; height: auto; padding: 0 4px; background: var(--over-bg); color: var(--over); font-size: 12px; }
+.swatch--use { background: linear-gradient(90deg, #fff, #0f6b3a); border: 1px solid var(--line); }
 .swatch--selected { border: 3px solid var(--accent); }
 .swatch--current { border: 2px dashed var(--current); }
 
@@ -216,16 +236,18 @@ summary { cursor: pointer; }
 .results small { color: var(--muted); font-size: 12px; font-weight: 400; }
 .results tbody td, .results tbody th { font-size: 14px; font-weight: 400; }
 .results tbody tr:first-child td, .results tbody tr:first-child th { font-weight: 600; }
+.results td.is-over { color: var(--error); }
+.results td.is-over small { color: inherit; font-weight: 600; }
 .row-label { display: inline-block; width: 60px; color: var(--muted); font-size: 12px; font-weight: 400; }
 
 .check-note { color: var(--muted); }
 .check-note.is-warning { color: var(--warning); }
 
+.type-row select { width: auto; min-width: 220px; max-width: 420px; }
 .type-row { display: flex; align-items: center; gap: 8px; }
 .type-row label { flex: none; font-weight: 600; }
-.type-row select {
-  min-width: 220px;
-  max-width: 420px;
+select {
+  width: 100%;
   min-height: 30px;
   padding: 4px 8px;
   border: 1px solid var(--control-line);

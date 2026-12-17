@@ -1,7 +1,8 @@
-"""Verify Ductulator's resize and shape change without loading Revit.
+"""Verify Ductulator's Revit-side behavior without loading Revit.
 
 Key behaviors: change type and size in one transaction, verify the result,
-roll back on any failure, and report connections that came apart.
+roll back on any failure, report connections that came apart, and suggest
+the VA duct service from what a duct's system feeds.
 Revit API notes: mock DuctType, ChangeTypeId, and transaction boundaries.
 Design decisions: execute the real functions; substitute only the host API.
 """
@@ -106,6 +107,10 @@ class Model:
             "TransactionStatus": NS(Committed="Committed"),
             "FilteredElementCollector": lambda _doc: NS(OfClass=lambda _type: self.types),
             "UnitUtils": None,
+            "BuiltInCategory": NS(OST_DuctTerminal=-1, OST_MechanicalEquipment=-2),
+            "ElementId": lambda value: NS(Value=value),
+            "DuctSystemType": NS(SupplyAir="supply", ReturnAir="return", ExhaustAir="exhaust"),
+            "FlowDirectionType": NS(Out="out"),
             "UnitTypeId": NS(CubicFeetPerMinute=0, FeetPerMinute=0,
                              InchesOfWater60DegreesFahrenheitPer100Feet=0),
         }
@@ -120,6 +125,22 @@ class Model:
 def rectangular(model, **kwargs):
     model.duct = FakeDuct(model, {WIDTH: Param(2.0), HEIGHT: Param(1.0)}, **kwargs)
     return model.duct
+
+
+def terminal(category, direction="in", system_id=7):
+    """A diffuser (-1) or equipment (-2), with a piping connector that raises."""
+    class PipeConnector:
+        @property
+        def MEPSystem(self):
+            raise ValueError("not supported")
+
+    air = NS(MEPSystem=NS(Id=NS(Value=system_id)), Direction=direction)
+    return NS(Category=NS(Id=NS(Value=category)),
+              MEPModel=NS(ConnectorManager=NS(Connectors=[PipeConnector(), air])))
+
+
+def system(system_type, *terminals):
+    return NS(MEPSystem=NS(Id=NS(Value=7), SystemType=system_type, Elements=terminals))
 
 
 def ironpython_dumps(value, ensure_ascii=True):
@@ -196,6 +217,38 @@ class DuctulatorShapeTests(unittest.TestCase):
             with self.assertRaisesRegex(Exception, text):
                 model.load()["apply_duct_size"](rectangular(model), TO_ROUND)
             self.assertEqual(model.log[-1], "rollback")
+
+    def test_suggests_service_from_what_the_system_feeds(self):
+        suggest = Model().load()["suggest_duct_service"]
+        diffuser, vav, ahu = terminal(-1), terminal(-2), terminal(-2, "out")
+        cases = [
+            (system("return", diffuser), "low", "return air"),
+            (system("exhaust", diffuser), "low", "exhaust air"),
+            (system("supply", vav, vav), "medium", "only equipment"),
+            (system("supply", diffuser), "low", "only diffusers"),
+            (system("supply", vav, diffuser), "low", "both equipment and diffusers. Confirm"),
+            # An AHU that is not the system's base equipment is its source, not a load.
+            (system("supply", ahu, diffuser), "low", "only diffusers"),
+            (system("supply", ahu, vav), "medium", "only equipment"),
+            (system("supply", ahu), None, "Not detected"),
+            # A VAV's own discharge counts as a source only in the system it feeds.
+            (system("supply", terminal(-2, "out", system_id=8)), "medium", "only equipment"),
+            (system("supply"), None, "Not detected"),
+            (system("other", diffuser), None, "Not detected"),
+            (NS(MEPSystem=None), None, "Not detected"),
+            (NS(), None, "Not detected"),
+        ]
+        for duct, service, reason in cases:
+            with self.subTest(service=service, reason=reason):
+                actual = suggest(duct)
+                self.assertEqual(actual[0], service)
+                self.assertIn(reason, actual[1])
+
+    def test_unreadable_system_does_not_stop_a_duct_loading(self):
+        model = Model()
+        data = model.load()["read_duct_data"](rectangular(model))
+        self.assertIsNone(data["service"])
+        self.assertIn("Not detected", data["serviceReason"])
 
     def test_json_escapes_revit_diameter_symbol(self):
         namespace = Model().load()
