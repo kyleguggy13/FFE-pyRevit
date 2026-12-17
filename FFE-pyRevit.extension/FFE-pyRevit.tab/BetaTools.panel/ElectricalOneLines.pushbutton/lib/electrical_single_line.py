@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Trace equipment and lay out a top-down electrical one-line.
+"""Trace equipment and lay out a top-down electrical single-line.
 
 Key behaviors: keep one path per device, reserve space for labels and route
 each shared branch with a single horizontal line.
@@ -111,7 +111,7 @@ def BuildDiagramLayout(order, children, sizes, scale):
 def GetViewName(sourceName, existingNames):
     """Make a fresh Revit view name even when a previous diagram was edited."""
     clean = re.sub(r"[\\:{}\[\]|;<>?\x60~\x00-\x1f]", "-", sourceName).strip(" .-")
-    base = u"Electrical One-Line - " + (clean[:160] or u"Equipment")
+    base = u"Electrical Single-Line - " + (clean[:160] or u"Equipment")
     used = set(name.lower() for name in existingNames)
     candidate = base
     number = 2

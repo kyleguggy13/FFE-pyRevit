@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Generate an editable electrical one-line from a selected power source.
+"""Generate an editable electrical single-line from a selected power source.
 
 Key behaviors: trace downstream equipment, review family/type mappings,
 then create a new drafting view with detail items, notes and feeders.
@@ -8,7 +8,7 @@ Design: measure native instances before routing. Preserve existing drawings
 and never connect past equipment that failed to place.
 """
 
-__title__ = "Electrical One Lines"
+__title__ = "Electrical Single Lines"
 __version__ = "Version = v0.1"
 __doc__ = """Generate an electrical single-line diagram in a new drafting view.
 
@@ -45,7 +45,7 @@ from Autodesk.Revit.Exceptions import OperationCanceledException, RegenerationFa
 from Autodesk.Revit.UI.Selection import ISelectionFilter, ObjectType
 from pyrevit import forms, script
 
-from electrical_one_line import (
+from electrical_single_line import (
     BuildDiagramLayout, BuildElectricalHierarchy, GetViewName, ReadMappings,
 )
 
@@ -350,7 +350,7 @@ def GenerateSingleLine(doc, sourceName, order, children, symbols, labels, warnin
     viewName = GetViewName(sourceName, (v.Name for v in FilteredElementCollector(doc).OfClass(View)))
     viewTypeId = GetDefaultType(doc, ElementTypeGroup.ViewTypeDrafting, ViewFamilyType)
     textTypeId = GetDefaultType(doc, ElementTypeGroup.TextNoteType, TextNoteType)
-    with Edit(TransactionGroup(doc, "Generate Electrical One-Line"), group=True):
+    with Edit(TransactionGroup(doc, "Generate Electrical Single-Line"), group=True):
         with Edit(Transaction(doc, "Create electrical drafting view")):
             view = CreateDraftingView(doc, viewName, viewTypeId)
         with Edit(Transaction(doc, "Place electrical symbols and annotations")):
@@ -367,7 +367,7 @@ def RunCommand():
     """Complete all prompts before editing and persist choices only after success."""
     uidoc = __revit__.ActiveUIDocument
     if uidoc is None or uidoc.Document.IsFamilyDocument:
-        forms.alert("Open a Revit project before running Electrical One Lines.")
+        forms.alert("Open a Revit project before running Electrical Single Lines.")
         return
     doc = uidoc.Document
     if doc.IsReadOnly or doc.IsModifiable:
@@ -427,4 +427,4 @@ if __name__ == "__main__":
         pass
     except Exception as error:
         print(traceback.format_exc())
-        forms.alert(u"Electrical One Lines could not finish.\n\n{}".format(error))
+        forms.alert(u"Electrical Single Lines could not finish.\n\n{}".format(error))
