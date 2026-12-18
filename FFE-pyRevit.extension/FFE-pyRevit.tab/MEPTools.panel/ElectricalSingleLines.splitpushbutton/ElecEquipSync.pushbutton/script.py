@@ -6,10 +6,12 @@ Use one subtransaction per pair so an unavailable element cannot block others.
 """
 
 __title__ = "Elec Equip Sync"
-__version__ = "Version = v0.1"
+__version__ = "Version = v0.2"
 __doc__ = """Refresh selected detail items from their associated electrical equipment.
 
 Select detail items and run Sync, or pick them when prompted.
+SLD Browser symbols refresh their instance labels. Select either member of
+a switchboard to update the pair. Drafting-only symbols are skipped.
 For an older, unlinked item whose note has moved, select just that item
 and its text note together once to establish the link.
 
@@ -31,6 +33,7 @@ from Autodesk.Revit.DB import (
 from Autodesk.Revit.Exceptions import OperationCanceledException, RegenerationFailedException
 from Autodesk.Revit.UI.Selection import ISelectionFilter, ObjectType
 from pyrevit import forms
+from ffe_sld import GetMarker, IndexView, SyncPlacement
 
 from ffe_electrical_equipment import (
     Edit, GetDefaultType, GetLabel, GetLink, LinkNote, MODEL_ID, SetDetailIds,
@@ -152,11 +155,29 @@ def SyncEquipment(doc, items, explicit, warnings):
     """Commit successful pairs as a single undoable edit."""
     synced = 0
     notesByView = {}
-    with Edit(Transaction(doc, "Sync electrical equipment notes")):
+    byView, completed = {}, set()
+    with Edit(Transaction(doc, "Sync electrical equipment")):
         for item in items:
             try:
+                marker = GetMarker(item)
+                if marker and marker.Kind == "Drafting":
+                    continue
+                if marker:
+                    viewKey = item.OwnerViewId.Value
+                    key = (viewKey, marker.Placement)
+                    if key in completed:
+                        synced += 1
+                        continue
+                    if viewKey not in byView:
+                        byView[viewKey] = IndexView(doc, item.OwnerViewId)[0]
+                    members = byView[viewKey][marker.Placement]
                 with Edit(SubTransaction(doc)):
-                    SyncItem(doc, item, explicit, notesByView, warnings)
+                    if marker:
+                        SyncPlacement(doc, members, warnings)
+                    else:
+                        SyncItem(doc, item, explicit, notesByView, warnings)
+                if marker:
+                    completed.add(key)
                 synced += 1
             except (OperationCanceledException, RegenerationFailedException):
                 raise

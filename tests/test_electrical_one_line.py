@@ -15,7 +15,7 @@ from unittest.mock import Mock
 
 
 EXTENSION = Path(__file__).resolve().parents[1] / "FFE-pyRevit.extension"
-SPLIT = EXTENSION / "FFE-pyRevit.tab/BetaTools.panel/ElectricalSingleLines.splitpushbutton"
+SPLIT = EXTENSION / "FFE-pyRevit.tab/MEPTools.panel/ElectricalSingleLines.splitpushbutton"
 BUNDLE = SPLIT / "ElectricalSingleLines.pushbutton"
 SYNC = SPLIT / "ElecEquipSync.pushbutton"
 CORE = runpy.run_path(str(BUNDLE / "lib/electrical_single_line.py"))

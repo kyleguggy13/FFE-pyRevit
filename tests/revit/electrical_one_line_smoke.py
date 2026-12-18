@@ -10,11 +10,11 @@ import sys
 import tempfile
 import traceback
 
-from pyrevit import HOST_APP, DB
+from pyrevit import HOST_APP, DB, UI
 
 root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 extension = os.path.join(root, "FFE-pyRevit.extension")
-split = os.path.join(extension, "FFE-pyRevit.tab", "BetaTools.panel",
+split = os.path.join(extension, "FFE-pyRevit.tab", "MEPTools.panel",
                      "ElectricalSingleLines.splitpushbutton")
 bundle = os.path.join(split, "ElectricalSingleLines.pushbutton")
 
@@ -31,7 +31,8 @@ def BindTestIds(doc, api):
         categories = app.Create.NewCategorySet()
         categories.Insert(doc.Settings.Categories.get_Item(DB.BuiltInCategory.OST_DetailComponents))
         with api["Edit"](DB.Transaction(doc, "Bind test IDs")):
-            for name in ("ElementId", "ElementId_Associated Model Element"):
+            for name in ("ElementId", "ElementId_Associated Model Element", "PANEL_NAME", "VOLTAGE",
+                         "WIRE_TYPE", "TRIP_RATING", "BREAKER", "KAIC", "KISC", "SWB_NAME", "AMP_RATING"):
                 options = DB.ExternalDefinitionCreationOptions(name, DB.SpecTypeId.String.Text)
                 definition = group.Definitions.Create(options)
                 assert doc.ParameterBindings.Insert(definition, app.Create.NewInstanceBinding(categories))
@@ -100,6 +101,178 @@ def CheckSync(doc, view, labels):
     assert DB.FilteredElementCollector(doc).OwnedByView(view.Id).OfClass(DB.TextNote).GetElementCount() == len(items)
 
 
+def CheckBrowser(doc, api, equipment, symbols):
+    """Use renamed sample families as stand-ins. Never save these changes."""
+    from System.Windows import Rect, RoutedEventArgs, Size
+    from System.Windows.Controls import Button, TextBlock, VirtualizingPanel, ScrollUnit
+    from System.Windows.Media import VisualTreeHelper
+    import ffe_sld as sld
+    from ffe_sld_rules import PANEL, BOARD, INFO, GetStatus
+    voltages = {sld.GetSystemVoltage(system, DB.Element.Name.GetValue(system))
+                for system in DB.FilteredElementCollector(doc).OfClass(sld.DistributionSysType)}
+    assert "208/120V" in voltages and "480/277V" in voltages, voltages
+    browser = {"__name__": "smoke", "__file__": os.path.join(split, "SLDBrowser.pushbutton", "script.py")}
+    execfile(browser["__file__"], browser)
+    sync = {"__name__": "smoke", "__file__": os.path.join(split, "ElecEquipSync.pushbutton", "script.py")}
+    execfile(sync["__file__"], sync)
+
+    models = {}
+    for item in equipment.values():
+        field = item.get_Parameter(DB.BuiltInParameter.RBS_ELEC_PANEL_NAME)
+        if field and field.AsString():
+            models.setdefault(item.Symbol.Family.Name, item)
+    panel, board = list(models.values())[:2]
+    types = {}
+    for symbol in symbols.values():
+        types.setdefault(symbol.Family.Name, symbol)
+    # Snowdon has only two point-based detail families. Reuse them in stages.
+    first, second = list(types.values())[:2]
+    with api["Edit"](DB.Transaction(doc, "Prepare SLD test content")):
+        panel.Symbol.Family.Name = "FFE_Panelboard_Universal"
+        board.Symbol.Family.Name = "FFE_Distribution SB_Universal"
+        first.Family.Name = PANEL
+        second.Family.Name = "FFE_SLD_TEST"
+        for variant in ("DEMO", "EM", "EXIST", "NORM"):
+            first.Duplicate(variant)
+        viewType = api["GetDefaultType"](doc, DB.ElementTypeGroup.ViewTypeDrafting, DB.ViewFamilyType)
+        view = api["CreateDraftingView"](doc, "SLD test", viewType)
+    assert panel.Id.Value in sld.GetEquipment(doc)
+    assert PANEL in sld.GetSymbols(doc)
+    warnings = []
+    item = sld.Place(doc, view, panel, [first], DB.XYZ.Zero, warnings)[0]
+    free = sld.Place(doc, view, None, [second], DB.XYZ(100, 0, 0), warnings)[0]
+    print("Panel label warnings: {}".format(warnings))
+    assert item.LookupParameter("PANEL_NAME").AsString() == api["GetLabel"](panel, []).split("\r")[0]
+    assert sld.GetMarker(free).Kind == "Drafting"
+    assert sync["SyncEquipment"](doc, [item, free], None, []) == 1
+    print("PASS - browser panel and drafting placements")
+
+    class Pick(object):
+        """Supply a fixed insertion point without requiring interactive clicks."""
+        def PickPoint(self, prompt):
+            return DB.XYZ(200, 0, 0)
+
+    class Snapshot(object):
+        Document = doc
+        ActiveView = view
+        Selection = Pick()
+
+    window = browser["Browser"]()
+    app = HOST_APP.uiapp or UI.UIApplication(doc.Application)
+    window.Attach(app)
+
+    def Controls(node, kind):
+        """Check rendered template bindings even in an offscreen Revit session."""
+        if isinstance(node, kind):
+            yield node
+        for index in range(VisualTreeHelper.GetChildrenCount(node)):
+            for value in Controls(VisualTreeHelper.GetChild(node, index), kind):
+                yield value
+
+    def Render(height=320):
+        window.rows.Measure(Size(380, height))
+        window.rows.Arrange(Rect(0, 0, 380, height))
+        window.rows.UpdateLayout()
+
+    def Click(kind, name=None):
+        Render()
+        button = next(b for b in Controls(window.rows, Button)
+                      if isinstance(b.DataContext, browser[kind])
+                      and (not name or b.DataContext.Name == name))
+        button.RaiseEvent(RoutedEventArgs(Button.ClickEvent, button))
+        Render()
+
+    try:
+        window._Reload(Snapshot())
+        assert window.rows.Items.Count >= 2
+        assert VirtualizingPanel.GetScrollUnit(window.rows) == ScrollUnit.Pixel
+        Render(90)
+        viewer = window._Scroller()
+        assert viewer.ScrollableHeight > 40
+        window._target = 40.0
+        window._ScrollStep(None, None)
+        window.rows.UpdateLayout()
+        assert 0 < viewer.VerticalOffset < 40, viewer.VerticalOffset
+        for step in range(12):
+            window._ScrollStep(None, None)
+            window.rows.UpdateLayout()
+        assert abs(viewer.VerticalOffset - 40) < 1
+        window.search.Text = "FFE_Panelboard_Universal"
+        total = window.rows.Items.Count
+        assert window.rows.Items[0].IsHeading and total >= 2
+        Click("Heading")
+        assert window.rows.Items.Count == 1 and not window.placeButton.IsEnabled
+        window._Reload(Snapshot())
+        assert window.rows.Items.Count == 1
+        Click("Heading")
+        assert window.rows.Items.Count == total
+        window.rows.SelectedIndex = 1
+        assert window.placeButton.IsEnabled
+        Render()
+        labels = [block.Text for block in Controls(window.rows, TextBlock)]
+        assert window.rows.SelectedItem.Title in labels, labels
+        assert window.rows.SelectedItem.State in labels, labels
+        assert window.choices.Children.Count == 2
+        window.unplaced.IsChecked = True
+        window._Filter()
+        assert all(row.IsHeading or not row.Placements for row in window.rows.Items)
+        window.tabs.SelectedIndex = 1
+        assert window.rows.Items.Count == len(sld.GetSymbols(doc))
+        assert all(not row.State and "linked" not in row.Tip.lower() for row in window.rows.Items)
+        window.search.Text = "FFE_SLD_TEST"
+        assert window.rows.Items.Count == 1
+        window.search.Text = "DEMO"
+        assert window.rows.Items.Count == 1
+        family = window.rows.Items[0]
+        assert family.Title == PANEL and family.DraftType == "NORM"
+        assert [o.Name for o in family.Options[:4]] == ["NORM", "EXIST", "EM", "DEMO"]
+        Click("TypeOption", "DEMO")
+        assert window.rows.SelectedItem == family and family.DraftType == "DEMO"
+        assert [o.Name for o in family.Options if o.Chosen] == ["DEMO"]
+        selected = [b.DataContext.Name for b in Controls(window.rows, Button)
+                    if isinstance(b.DataContext, browser["TypeOption"])
+                    and str(b.Background) == "#FF105777"]
+        assert selected == ["DEMO"], selected
+        assert window.placeButton.IsEnabled and not window.findButton.IsEnabled
+        action = window._Action("place", window.rows.SelectedItem)
+        browser["Drop"](window, action).Execute(Snapshot(), "FFE SLD")
+        assert "Placed 1" in window.feedback.Text, window.feedback.Text
+        assert len(list(sld.ViewDetails(doc, view.Id))) == 3
+        assert window.rows.Items.Count == 1 and window.rows.SelectedItem.DraftType == "DEMO"
+        assert any(d.Symbol.Id == sld.GetSymbols(doc)[PANEL]["DEMO"].Id
+                   for d in sld.ViewDetails(doc, view.Id))
+        assert len(sld.IndexView(doc, view.Id, True)[1][panel.Id.Value]) == 1
+        assert sum(sld.GetMarker(d).Kind == "Drafting" for d in sld.ViewDetails(doc, view.Id)) == 2
+        print("PASS - browser WPF and filtering")
+    finally:
+        window.Detach(app)
+
+    with api["Edit"](DB.Transaction(doc, "Prepare switchboard symbols")):
+        for detail in list(sld.ViewDetails(doc, view.Id)):
+            doc.Delete(detail.Id)
+        first.Family.Name = BOARD
+        second.Family.Name = INFO
+    pair = sld.Place(doc, view, board, [first, second], DB.XYZ(50, 0, 0), warnings)
+    point = DB.XYZ(150, 0, 0)
+    standalone = sld.Place(doc, view, None, [second], point, warnings)
+    assert len(standalone) == 1 and standalone[0].Location.Point.IsAlmostEqualTo(point)
+    assert sync["SyncEquipment"](doc, standalone, None, []) == 0
+    assert pair[1].LookupParameter("SWB_NAME").AsString()
+    assert pair[0].get_BoundingBox(view).Max.X < pair[1].get_BoundingBox(view).Min.X
+    placements = sld.IndexView(doc, view.Id, True)[1]
+    assert len(placements) == 1 and GetStatus(placements[board.Id.Value]) == "Placed"
+    with api["Edit"](DB.Transaction(doc, "Edit browser label")):
+        pair[1].LookupParameter("SWB_NAME").Set("stale")
+    assert sync["SyncEquipment"](doc, [pair[0]], None, []) == 1
+    assert pair[1].LookupParameter("SWB_NAME").AsString() != "stale"
+    assert not list(DB.FilteredElementCollector(doc).OwnedByView(view.Id).OfClass(DB.TextNote))
+    with api["Edit"](DB.Transaction(doc, "Delete info")):
+        doc.Delete(pair[1].Id)
+    assert GetStatus(sld.IndexView(doc, view.Id, True)[1][board.Id.Value]) == "Incomplete"
+    assert sync["SyncEquipment"](doc, [pair[0]], None, []) == 0
+    print("PASS - browser placement, pairing and Sync")
+
+
 def CheckDrawing(doc):
     """Validate all equipment and distinct output on rerun."""
     sys.path.insert(0, os.path.join(bundle, "lib"))
@@ -153,6 +326,7 @@ def CheckDrawing(doc):
     assert dialog.generateButton.IsEnabled
     dialog._Generate(None, None)
     assert all(dialog.Result[key] == choices[0] for key in counts)
+    CheckBrowser(doc, api, equipment, details)
 
 
 if __name__ == "__main__":

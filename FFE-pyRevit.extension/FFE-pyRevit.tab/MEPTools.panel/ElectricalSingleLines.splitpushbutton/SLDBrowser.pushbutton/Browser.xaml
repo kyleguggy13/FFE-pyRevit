@@ -1,0 +1,164 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="SLD Browser" Width="415" Height="725" MinWidth="370" MinHeight="520"
+        ShowInTaskbar="False" WindowStartupLocation="CenterOwner" Background="#F5F7FA"
+        Foreground="#182F41" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+    <Window.Resources>
+        <Style TargetType="Button">
+            <Setter Property="Padding" Value="12,5"/>
+            <Setter Property="Background" Value="#FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#BBCBD4"/>
+            <Setter Property="Foreground" Value="#174968"/>
+        </Style>
+        <Style TargetType="TabItem">
+            <Setter Property="Padding" Value="14,7"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+        </Style>
+        <Style x:Key="OptionButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Padding" Value="8,3"/>
+            <Setter Property="MinWidth" Value="54"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Margin" Value="0,5,5,0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="1" Padding="{TemplateBinding Padding}" CornerRadius="2">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#E6EEF4"/>
+                    <Setter Property="BorderBrush" Value="#30546B"/>
+                </Trigger>
+                <DataTrigger Binding="{Binding Chosen}" Value="True">
+                    <Setter Property="Background" Value="#105777"/>
+                    <Setter Property="Foreground" Value="White"/>
+                    <Setter Property="BorderBrush" Value="#105777"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+        <DataTemplate x:Key="SectionTemplate">
+            <Button Background="#E6EEF4" BorderThickness="0" Padding="10,7"
+                    HorizontalContentAlignment="Stretch" Foreground="#30546B"
+                    AutomationProperties.Name="{Binding Group}">
+                <DockPanel>
+                    <TextBlock DockPanel.Dock="Right" Text="{Binding Count}" Margin="8,0,0,0"/>
+                    <Path Stroke="#30546B" StrokeThickness="1.6" VerticalAlignment="Center"
+                          Data="{Binding Chevron}" Margin="1,0,10,0"/>
+                    <TextBlock Text="{Binding Group}" FontWeight="SemiBold"/>
+                </DockPanel>
+            </Button>
+        </DataTemplate>
+        <DataTemplate x:Key="SymbolTemplate">
+            <Border Padding="7,8" BorderBrush="#E2E9ED" BorderThickness="0,0,0,1" ToolTip="{Binding Tip}">
+                <DockPanel>
+                    <Border DockPanel.Dock="Left" VerticalAlignment="Center" Width="58" Height="54" Background="White"
+                            BorderBrush="#DEE6EC" BorderThickness="1" Margin="0,0,10,0">
+                        <Grid>
+                            <Image Source="{Binding Preview}" Stretch="Uniform" Margin="3"/>
+                            <Path HorizontalAlignment="Center" VerticalAlignment="Center"
+                                  Stroke="#758D9C" StrokeThickness="1.5"
+                                  Data="M12,0 L12,8 M3,8 H21 V22 H3 Z M12,22 V30">
+                                <Path.Style>
+                                    <Style TargetType="Path">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding Preview}" Value="{x:Null}">
+                                                <Setter Property="Visibility" Value="Visible"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Path.Style>
+                            </Path>
+                        </Grid>
+                    </Border>
+                    <StackPanel VerticalAlignment="Center">
+                        <DockPanel>
+                            <TextBlock Text="{Binding State}" Foreground="{Binding Color}"
+                                       FontSize="12" FontWeight="SemiBold" DockPanel.Dock="Right" Margin="5,0,0,0"/>
+                            <TextBlock Text="{Binding Title}" FontSize="14" FontWeight="SemiBold"
+                                       Foreground="#15374E" TextTrimming="CharacterEllipsis"/>
+                        </DockPanel>
+                        <StackPanel Visibility="{Binding EquipmentVisibility}">
+                            <TextBlock Text="{Binding Subtitle}" Foreground="#40596B" TextTrimming="CharacterEllipsis"/>
+                            <TextBlock Text="{Binding Description}" Foreground="#5B6D78"
+                                       FontSize="12" TextTrimming="CharacterEllipsis"/>
+                        </StackPanel>
+                        <ItemsControl ItemsSource="{Binding Options}" Visibility="{Binding OptionsVisibility}">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Button Style="{StaticResource OptionButton}" ToolTip="{Binding Name}"
+                                            AutomationProperties.Name="{Binding Name}">
+                                        <TextBlock Text="{Binding Name}" MaxWidth="200" TextTrimming="CharacterEllipsis"/>
+                                    </Button>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+        </DataTemplate>
+        <Style TargetType="ListBoxItem">
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="ContentTemplate" Value="{StaticResource SymbolTemplate}"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsHeading}" Value="True">
+                    <Setter Property="Focusable" Value="False"/>
+                    <Setter Property="ContentTemplate" Value="{StaticResource SectionTemplate}"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+    </Window.Resources>
+    <DockPanel Margin="14">
+        <StackPanel DockPanel.Dock="Top">
+            <DockPanel>
+                <Button x:Name="refreshButton" DockPanel.Dock="Right" Content="Refresh"
+                        ToolTip="Reload equipment, symbols and placement status"/>
+                <TextBlock Text="Electrical Single Line" VerticalAlignment="Center"
+                           FontSize="19" FontWeight="SemiBold"/>
+            </DockPanel>
+            <TextBlock x:Name="viewName" Margin="0,4,0,12" Foreground="#50687A" TextTrimming="CharacterEllipsis"/>
+            <TabControl x:Name="tabs" BorderThickness="0" Background="Transparent" Padding="0">
+                <TabItem Header="Model Equipment"/>
+                <TabItem Header="Drafting Symbols"/>
+            </TabControl>
+            <DockPanel Margin="0,9,0,8">
+                <CheckBox x:Name="unplaced" Content="Unplaced only" DockPanel.Dock="Right"
+                          VerticalAlignment="Center" Margin="12,0,0,0"/>
+                <TextBlock Text="Search" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                <TextBox x:Name="search" Padding="6,5" BorderBrush="#BBCBD4"
+                         ToolTip="Filter by equipment name, family, type or ID"/>
+            </DockPanel>
+        </StackPanel>
+        <StackPanel DockPanel.Dock="Bottom">
+            <TextBlock x:Name="summary" Margin="0,7,0,6" Foreground="#486273"/>
+            <StackPanel x:Name="choices"/>
+            <DockPanel Margin="0,8,0,6">
+                <Button x:Name="findButton" Content="Locate" DockPanel.Dock="Left" Margin="0,0,7,0"
+                        ToolTip="Select the linked details in this view"/>
+                <Button x:Name="placeButton" Content="Place" Background="#105777" Foreground="White"
+                        BorderBrush="#105777" FontWeight="SemiBold" IsEnabled="False"/>
+            </DockPanel>
+            <ScrollViewer MaxHeight="75" VerticalScrollBarVisibility="Auto">
+                <TextBlock x:Name="feedback" TextWrapping="Wrap" Foreground="#37566D"/>
+            </ScrollViewer>
+        </StackPanel>
+        <Grid>
+            <ListBox x:Name="rows" BorderBrush="#CED9E1" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     ScrollViewer.CanContentScroll="True" VirtualizingPanel.ScrollUnit="Pixel"
+                     VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"
+                     VirtualizingPanel.CacheLength="1,1" VirtualizingPanel.CacheLengthUnit="Page"/>
+            <TextBlock x:Name="emptyText" VerticalAlignment="Center" HorizontalAlignment="Center"
+                       TextAlignment="Center" Foreground="#526877" TextWrapping="Wrap" Margin="18"
+                       IsHitTestVisible="False"/>
+        </Grid>
+    </DockPanel>
+</Window>
