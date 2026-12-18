@@ -45,6 +45,34 @@ def DraftTypes(names):
     return sorted(names, key=lambda name: (order.get(name.upper(), 4), name.upper(), name))
 
 
+def PhaseType(created, demolished):
+    """Classify the equipment instance independently of the drafting view's phase."""
+    new = ("new", "new construction")
+    created = (created or u"").strip().lower()
+    if created == "existing":
+        return "DEMO" if (demolished or u"").strip().lower() in new else "EXIST"
+    if created in new:
+        return "NORM"
+    return None
+
+
+def EquipmentType(names, phaseType):
+    """Keep exact loaded spelling and avoid substituting a different phase."""
+    if not names:
+        return None
+    if not phaseType:
+        return DraftTypes(names)[0]
+    for name in names:
+        if name.strip().upper() == phaseType:
+            return name
+    # A single generic type (for example a switchboard info block) is phase independent.
+    if len(names) == 1:
+        only = next(iter(names))
+        if only.strip().upper() not in ("NORM", "EXIST", "DEMO", "EM"):
+            return only
+    return None
+
+
 def GetVoltage(text):
     """Extract one voltage only. Avoid mistaking a wire or phase count for volts."""
     matches = re.findall(r"(?<![\d./])(\d+(?:\.\d+)?)\s*(?:Y?\s*/\s*(\d+(?:\.\d+)?)\s*V?|V)(?![A-Z\d])",

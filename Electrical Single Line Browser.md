@@ -26,7 +26,19 @@ Match the complete model family name. Never resolve a model by a partial name, d
 | `FFE_EE_VFD` | `FFE_SLD_VFD` |
 | `FFE_Disconnect Switches` | `FFE_SLD_DISCONNECT` |
 
-The table specifies families. Use the sole loaded compatible detail type automatically. For a switchboard, resolve each of its two detail types independently. When several types exist, offer a type selector within the mapped family and remember the choice for that model family and type during the session. Revalidate remembered choices on refresh. Leave the batch generator's saved mappings alone.
+### Equipment phase defaults
+
+**Model Equipment** selects a type for each instance from its model phases. The preview, type picker and placement use the same selection. New and New Construction are equivalent. Phase and type names are matched without regard to case.
+
+| Phase Created | Phase Demolished | Detail type |
+| --- | --- | --- |
+| New | Any | `NORM` |
+| Existing | New | `DEMO` |
+| Existing | Unset or another phase | `EXIST` |
+
+Each switchboard component resolves its type separately. A family with one generic type, such as an information block, uses that type. If the expected variant is missing, select a substitute before placing. For unrecognized creation phases, the picker starts with the first available type in the drafting list order.
+
+Manual selections, including `EM`, apply to that individual equipment item and component while the browser stays open. A change in phase classification resets the default on refresh. Drafting Symbols, existing placements and the batch generator retain their own type choices.
 
 ## Browser behavior
 
@@ -35,6 +47,12 @@ The table specifies families. Use the sole loaded compatible detail type automat
 - Show the exact missing family name or unsupported placement type on affected rows. Keep other rows usable. Refresh after placement and when changing projects or views. Include a manual refresh for loaded families and model edits.
 - **Drafting Symbols** shows one row per loaded `FFE_SLD_` family, including all eight mapped families. Only loaded types appear. The buttons show NORM, EXIST, EM and DEMO first when present, followed by other types in alphabetical order. The highlighted type controls the preview and placement. Each family remembers its own choice while the browser stays open in the same project.
 - You can browse drafting symbols in any project view and place them in a drafting view. Equipment filters and link status stay on **Model Equipment**. Placing a drafting symbol creates just the selected type, including either switchboard component individually. These placements have no equipment association or separate note and are skipped by Sync.
+
+## Custom previews
+
+Place PNGs in `SLDBrowser.pushbutton/support/previews` and click **Refresh**. Both tabs show the preview for the currently selected type. Hover over its thumbnail for a larger view.
+
+The browser first looks for a type-specific image such as `FFE_SLD_ATS__NORM.png`, then a family image such as `FFE_SLD_ATS.png`. Matching ignores capitalization. Missing or unreadable images fall back to the next available preview, then Revit's thumbnail and finally the placeholder. Preview files do not create or load Revit types.
 
 ## Switchboard placement
 

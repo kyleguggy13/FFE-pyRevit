@@ -104,7 +104,7 @@ def CheckSync(doc, view, labels):
 def CheckBrowser(doc, api, equipment, symbols):
     """Use renamed sample families as stand-ins. Never save these changes."""
     from System.Windows import Rect, RoutedEventArgs, Size
-    from System.Windows.Controls import Button, TextBlock, VirtualizingPanel, ScrollUnit
+    from System.Windows.Controls import Button, Image, TextBlock, VirtualizingPanel, ScrollUnit
     from System.Windows.Media import VisualTreeHelper
     import ffe_sld as sld
     from ffe_sld_rules import PANEL, BOARD, INFO, GetStatus
@@ -244,6 +244,75 @@ def CheckBrowser(doc, api, equipment, symbols):
         assert len(sld.IndexView(doc, view.Id, True)[1][panel.Id.Value]) == 1
         assert sum(sld.GetMarker(d).Kind == "Drafting" for d in sld.ViewDetails(doc, view.Id)) == 2
         print("PASS - browser WPF and filtering")
+
+        # Reuse the four sample variants with the supplied ATS artwork on both tabs.
+        with api["Edit"](DB.Transaction(doc, "Test ATS previews")):
+            for detail in list(sld.ViewDetails(doc, view.Id)):
+                doc.Delete(detail.Id)
+            panel.Symbol.Family.Name = "FFE_ATS_Universal"
+            first.Family.Name = "FFE_SLD_ATS"
+        window._Reload(Snapshot())
+        window.search.Text = "FFE_SLD_ATS"
+        previews = {}
+        for name in ("NORM", "EXIST", "EM", "DEMO"):
+            Click("TypeOption", name)
+            path = browser["GetPreviewFiles"]()["ffe_sld_ats__{}.png".format(name.lower())]
+            image = window.rows.SelectedItem.Preview
+            assert image and image.IsFrozen and image == window._images[path]
+            assert any(control.Source == image for control in Controls(window.rows, Image))
+            previews[name] = image
+        assert len(set(previews.values())) == 4
+        window.unplaced.IsChecked = False
+        window.tabs.SelectedIndex = 0
+        window.search.Text = "FFE_ATS_Universal"
+        window.rows.SelectedIndex = 1
+        for name, image in previews.items():
+            window.choices.Children[1].SelectedItem = name
+            assert window.rows.SelectedItem.Preview == image
+        print("PASS - four ATS previews on drafting and equipment tabs")
+
+        # Three instances of the same model type must select different detail types.
+        phases = {phase.Name.lower(): phase.Id for phase in doc.Phases}
+        existing = phases["existing"]
+        new = phases.get("new") or phases["new construction"]
+        samples = {}
+        with api["Edit"](DB.Transaction(doc, "Test equipment phases")):
+            for i, name in enumerate(("NORM", "EXIST", "DEMO")):
+                ids = DB.ElementTransformUtils.CopyElement(doc, panel.Id, DB.XYZ(30 + 5 * i, 0, 0))
+                sample = next(doc.GetElement(key) for key in ids
+                              if sld.IsEquipment(doc.GetElement(key)))
+                sample.DemolishedPhaseId = DB.ElementId.InvalidElementId
+                sample.CreatedPhaseId = new if name == "NORM" else existing
+                if name == "DEMO":
+                    sample.DemolishedPhaseId = new
+                samples[name] = sample
+        window._Reload(Snapshot())
+        for name in ("NORM", "EXIST", "DEMO"):
+            sample = samples[name]
+            row = next(r for r in window._equipment if r.Identity == sample.UniqueId)
+            window.rows.SelectedItem = row
+            assert window.choices.Children[1].SelectedItem == name
+            assert row.Preview == previews[name]
+            action = window._Action("place", row)
+            assert action[-1][0][1] == name
+            if name == "NORM":
+                window.choices.Children[1].SelectedItem = "EM"
+                assert row.Preview == previews["EM"]
+            if name == "DEMO":
+                browser["Drop"](window, action).Execute(Snapshot(), "FFE SLD")
+                placed = list(sld.ViewDetails(doc, view.Id))
+                assert len(placed) == 1 and sld.GetTypeKey(placed[0].Symbol)[1] == name, window.feedback.Text
+        row = next(r for r in window._equipment if r.Identity == samples["NORM"].UniqueId)
+        assert row.Preview == previews["EM"]
+        stale = window._Action("place", row)
+        with api["Edit"](DB.Transaction(doc, "Change phase before placement")):
+            samples["NORM"].CreatedPhaseId = existing
+        browser["Drop"](window, stale).Execute(Snapshot(), "FFE SLD")
+        assert "phase changed" in window.feedback.Text, window.feedback.Text
+        assert len(list(sld.ViewDetails(doc, view.Id))) == 1
+        row = next(r for r in window._equipment if r.Identity == samples["NORM"].UniqueId)
+        assert row.Preview == previews["EXIST"]
+        print("PASS - instance-specific NORM, EXIST and DEMO selection and placement")
     finally:
         window.Detach(app)
 

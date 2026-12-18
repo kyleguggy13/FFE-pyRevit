@@ -22,7 +22,7 @@ from System import TimeSpan
 from System.Collections.Generic import List
 from System.Drawing import Size
 from System.Drawing.Imaging import ImageFormat
-from System.IO import MemoryStream
+from System.IO import File, MemoryStream
 from System.Windows import Application, RoutedEventHandler, SystemParameters, Visibility, Thickness
 from System.Windows.Controls import Button, ComboBox, ItemsControl, ScrollViewer, TextBlock
 from System.Windows.Input import MouseButtonState
@@ -36,14 +36,62 @@ from pyrevit import forms
 
 from ffe_electrical_equipment import GetLabel, GetTypeKey
 from ffe_sld import GetEquipment, GetSymbols, IndexView, Place
-from ffe_sld_rules import DraftTypes, FAMILIES, GetStatus
+from ffe_sld_rules import DraftTypes, EquipmentType, FAMILIES, GetStatus, PhaseType
 
 _HINT = u"Drag or double-click a row, then click the insertion point in the drawing."
 _WINDOWS = []
+_PREVIEW_DIR = os.path.join(os.path.dirname(__file__), "support", "previews")
 
 
-def GetPreview(symbol):
-    """Freeze a copy of the preview so WPF never owns the Revit bitmap."""
+def GetEquipmentPhase(item, phases):
+    """Use the model's creation and demolition phases, including unset phase IDs."""
+    return PhaseType(phases.get(item.CreatedPhaseId.Value), phases.get(item.DemolishedPhaseId.Value))
+
+
+def GetPreviewFiles():
+    """Match actual files only, without interpreting project type names as paths."""
+    try:
+        return {name.lower(): os.path.join(_PREVIEW_DIR, name)
+                for name in os.listdir(_PREVIEW_DIR) if name.lower().endswith(".png")}
+    except OSError:
+        return {}
+
+
+def _DecodePreview(stream):
+    """Load the pixels immediately so a designer can replace the PNG while browsing."""
+    image = BitmapImage()
+    image.BeginInit()
+    image.CacheOption = BitmapCacheOption.OnLoad
+    image.StreamSource = stream
+    image.EndInit()
+    image.Freeze()
+    return image
+
+
+def _ReadPreview(path):
+    """Dispose the file handle even when the PNG is incomplete or invalid."""
+    stream = File.OpenRead(path)
+    try:
+        return _DecodePreview(stream)
+    finally:
+        stream.Dispose()
+
+
+def GetPreview(symbol, family, name, files, cache):
+    """Prefer a type PNG, then a shared family PNG, then the Revit preview."""
+    for filename in (u"{}__{}.png".format(family, name), u"{}.png".format(family)):
+        path = files.get(filename.lower())
+        if not path:
+            continue
+        if path not in cache:
+            try:
+                cache[path] = _ReadPreview(path)
+            except Exception:
+                # A bad type image must not suppress a usable family image.
+                cache[path] = None
+        if cache[path] is not None:
+            return cache[path]
+
     bitmap = symbol.GetPreviewImage(Size(112, 112))
     if bitmap is None:
         return None
@@ -51,13 +99,7 @@ def GetPreview(symbol):
     try:
         bitmap.Save(stream, ImageFormat.Png)
         stream.Position = 0
-        image = BitmapImage()
-        image.BeginInit()
-        image.CacheOption = BitmapCacheOption.OnLoad
-        image.StreamSource = stream
-        image.EndInit()
-        image.Freeze()
-        return image
+        return _DecodePreview(stream)
     finally:
         stream.Dispose()
         bitmap.Dispose()
@@ -84,10 +126,11 @@ class Row(forms.Reactive):
     IsHeading = False
 
     def __init__(self, group, title, subtitle, description, roles, modelKey, identity,
-                 placements, choices, names=(), saved=None):
+                 placements, choices, names=(), saved=None, phaseType=None):
         self.Group, self.Title, self.Subtitle = group, title, subtitle
         self.Description, self.Roles = description, roles
         self.ModelKey, self.Identity = modelKey, identity
+        self.PhaseType = phaseType
         self.Placements = placements
         self.EquipmentVisibility = Visibility.Visible if modelKey else Visibility.Collapsed
         self.OptionsVisibility = Visibility.Collapsed if modelKey else Visibility.Visible
@@ -155,6 +198,7 @@ class Browser(forms.WPFWindow):
         self._drag = None
         self._doc = self._view = None
         self._saved, self._types, self._images = {}, {}, {}
+        self._previewFiles = None
         self._draftChoices, self._collapsed = {}, set()
         self._scroll = None
         self._wheel = DispatcherTimer()
@@ -210,6 +254,7 @@ class Browser(forms.WPFWindow):
 
     def _RefreshClick(self, sender, args):
         self._images.clear()
+        self._previewFiles = None
         self._Queue(("refresh",))
 
     def _Queue(self, action):
@@ -232,6 +277,7 @@ class Browser(forms.WPFWindow):
         oldView = self._view
         if self._doc != doc:
             self._images.clear()
+            self._previewFiles = None
             self._saved.clear()
             self._draftChoices.clear()
             self._collapsed.clear()
@@ -244,6 +290,8 @@ class Browser(forms.WPFWindow):
             return
         view = uidoc.ActiveView
         warnings = []
+        if self._previewFiles is None:
+            self._previewFiles = GetPreviewFiles()
         symbols = GetSymbols(doc)
         for role in sorted(symbols):
             self._types[role] = {}
@@ -251,11 +299,13 @@ class Browser(forms.WPFWindow):
                 uid = symbol.UniqueId
                 if symbol.Family.FamilyPlacementType == DB.FamilyPlacementType.ViewBased:
                     self._types[role][name] = uid
-                if uid not in self._images:
+                # A family/type rename keeps its Revit ID but changes the preview filename.
+                key = (uid, role, name)
+                if key not in self._images:
                     try:
-                        self._images[uid] = GetPreview(symbol)
+                        self._images[key] = GetPreview(symbol, role, name, self._previewFiles, self._images)
                     except Exception:
-                        self._images[uid] = None
+                        self._images[key] = None
             names = DraftTypes(symbols[role])
             row = Row(role, role, "", "", (role,), None, role, [], self._types,
                       names, self._draftChoices.get(role))
@@ -269,6 +319,7 @@ class Browser(forms.WPFWindow):
         self.viewName.Text = u"{}   /   {}".format(doc.Title, view.Name)
         placements = IndexView(doc, view.Id, True)[1]
         equipment = GetEquipment(doc)
+        phases = {phase.Id.Value: phase.Name for phase in doc.Phases}
         for key, item in equipment.items():
             modelKey = GetTypeKey(item.Symbol)
             group, roles = FAMILIES[modelKey[0]]
@@ -276,7 +327,8 @@ class Browser(forms.WPFWindow):
             subtitle = u"   ·   ".join(lines[1:]) or modelKey[0]
             description = u"{}   ·   ID {}".format(modelKey[1], key)
             self._equipment.append(Row(group, lines[0], subtitle, description, roles, modelKey,
-                                       item.UniqueId, placements.get(key, []), self._types))
+                                       item.UniqueId, placements.get(key, []), self._types,
+                                       phaseType=GetEquipmentPhase(item, phases)))
         self._equipment.sort(key=lambda row: (row.Group, row.Title.lower(), row.Description))
         for row in self._equipment:
             self._SetPreview(row)
@@ -287,17 +339,27 @@ class Browser(forms.WPFWindow):
         return warnings if self.tabs.SelectedIndex == 0 else []
 
     def _Choice(self, row, role):
-        """Remember selections per model family/type and switchboard role."""
+        """Keep an explicit override local to one instance, phase and switchboard role."""
         if not row.ModelKey:
             return row.DraftType
         choices = self._types.get(role, {})
-        saved = self._saved.get((row.ModelKey, role))
-        return saved if saved in choices else (sorted(choices)[0] if choices else None)
+        key = (row.Identity, role)
+        if key in self._saved:
+            phase, name = self._saved[key]
+            if phase == row.PhaseType and name in choices:
+                return name
+            del self._saved[key]
+        return EquipmentType(choices, row.PhaseType)
+
+    def _MissingTypes(self, row):
+        """Flag phase variants that need a deliberate substitute before placement."""
+        return [role for role in row.Roles if self._types.get(role) and self._Choice(row, role) is None]
 
     def _SetPreview(self, row):
         role = row.Roles[0]
-        uid = self._types.get(role, {}).get(self._Choice(row, role))
-        row.Preview = self._images.get(uid)
+        name = self._Choice(row, role)
+        uid = self._types.get(role, {}).get(name)
+        row.Preview = self._images.get((uid, role, name))
         row.OnPropertyChanged("Preview")
 
     def _ChangeTab(self, sender, args):
@@ -417,33 +479,41 @@ class Browser(forms.WPFWindow):
         if isinstance(row, Heading):
             row = None
         self.choices.Children.Clear()
-        self.placeButton.IsEnabled = bool(self._view and row and not row.Errors)
+        self._UpdatePlacement(row)
         self.findButton.IsEnabled = bool(row and row.Placements)
         self.placeButton.Content = "Place another" if row and row.Placements else "Place"
         if not row or not self._view:
-            self._Message(_HINT if self._view else self.viewName.Text)
             return
-        issues = row.Errors + row.Issues
-        self._Message(u"\n".join(issues) if issues else _HINT, bool(issues))
         if row.ModelKey:
             for role in row.Roles:
                 options = self._types.get(role)
                 if options:
                     self.choices.Children.Add(TextBlock(Text=role, FontSize=11,
                                                        Margin=Thickness(0, 3, 0, 2)))
-                    picker = ComboBox(ItemsSource=sorted(options), Tag=role,
-                                      IsEnabled=len(options) > 1)
+                    picker = ComboBox(ItemsSource=DraftTypes(options), Tag=role,
+                                      IsEnabled=len(options) > 1 or self._Choice(row, role) is None)
                     picker.SelectedItem = self._Choice(row, role)
                     picker.SelectionChanged += self._TypeChanged
                     self.choices.Children.Add(picker)
 
+    def _UpdatePlacement(self, row):
+        """Update readiness without rebuilding a picker while the user changes it."""
+        missing = self._MissingTypes(row) if row else []
+        self.placeButton.IsEnabled = bool(self._view and row and not row.Errors and not missing)
+        if not row or not self._view:
+            self._Message(_HINT if self._view else self.viewName.Text)
+            return
+        issues = row.Errors + row.Issues
+        for role in missing:
+            issues.append(u"{} has no {} type. Choose a type to place.".format(role, row.PhaseType))
+        self._Message(u"\n".join(issues) if issues else _HINT, bool(issues))
+
     def _TypeChanged(self, sender, args):
         row = self.rows.SelectedItem
-        if row and sender.SelectedItem:
-            self._saved[row.ModelKey, sender.Tag] = sender.SelectedItem
-            for other in self._equipment:
-                if other.ModelKey == row.ModelKey:
-                    self._SetPreview(other)
+        if isinstance(row, Row) and row.ModelKey and sender.SelectedItem:
+            self._saved[row.Identity, sender.Tag] = (row.PhaseType, sender.SelectedItem)
+            self._SetPreview(row)
+            self._UpdatePlacement(row)
 
     def _Action(self, verb, row):
         """Capture the document, view and chosen symbol IDs before yielding to Revit."""
@@ -453,7 +523,7 @@ class Browser(forms.WPFWindow):
 
     def _Place(self, sender, args):
         row = self.rows.SelectedItem
-        if isinstance(row, Row) and not row.Errors:
+        if isinstance(row, Row) and self.placeButton.IsEnabled:
             self._Queue(self._Action("place", row))
 
     def _Locate(self, sender, args):
@@ -474,7 +544,7 @@ class Browser(forms.WPFWindow):
         if not isinstance(row, Row):
             return
         self.rows.SelectedItem = row
-        if not self._view or row.Errors or self.Pending or self._busy:
+        if not self.placeButton.IsEnabled or self.Pending or self._busy:
             return
         if args.ClickCount == 2:
             args.Handled = True
@@ -514,6 +584,11 @@ class Browser(forms.WPFWindow):
             equipment = doc.GetElement(row.Identity)
             if not equipment or GetTypeKey(equipment.Symbol) != row.ModelKey:
                 raise ValueError("Equipment changed. Refresh and try again.")
+            if verb == "place":
+                phases = {phase.Id.Value: phase.Name for phase in doc.Phases}
+                if GetEquipmentPhase(equipment, phases) != row.PhaseType:
+                    self._Reload(uidoc)
+                    raise ValueError("Equipment phase changed. Review the updated type and place again.")
             placements = IndexView(doc, view.Id, True)[1].get(equipment.Id.Value, [])
         if verb == "locate":
             ids = List[DB.ElementId]()

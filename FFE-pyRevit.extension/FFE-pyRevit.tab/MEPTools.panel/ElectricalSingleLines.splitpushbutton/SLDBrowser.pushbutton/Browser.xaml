@@ -59,7 +59,25 @@
                     <Border DockPanel.Dock="Left" VerticalAlignment="Center" Width="58" Height="54" Background="White"
                             BorderBrush="#DEE6EC" BorderThickness="1" Margin="0,0,10,0">
                         <Grid>
-                            <Image Source="{Binding Preview}" Stretch="Uniform" Margin="3"/>
+                            <Image Source="{Binding Preview}" Stretch="Uniform" Margin="3"
+                                   RenderOptions.BitmapScalingMode="HighQuality">
+                                <Image.Style>
+                                    <Style TargetType="Image">
+                                        <Style.Triggers>
+                                            <Trigger Property="Source" Value="{x:Null}">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                            </Trigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Image.Style>
+                                <Image.ToolTip>
+                                    <ToolTip Background="White" BorderBrush="#CED9E1" Padding="6">
+                                        <Image Source="{Binding PlacementTarget.Source, RelativeSource={RelativeSource AncestorType=ToolTip}}"
+                                               Width="192" Height="192" Stretch="Uniform"
+                                               RenderOptions.BitmapScalingMode="HighQuality"/>
+                                    </ToolTip>
+                                </Image.ToolTip>
+                            </Image>
                             <Path HorizontalAlignment="Center" VerticalAlignment="Center"
                                   Stroke="#758D9C" StrokeThickness="1.5"
                                   Data="M12,0 L12,8 M3,8 H21 V22 H3 Z M12,22 V30">

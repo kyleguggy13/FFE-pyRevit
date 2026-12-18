@@ -6,6 +6,7 @@ categories. The separate Revit smoke test covers storage and WPF controls.
 import ast
 from collections import namedtuple
 from contextlib import contextmanager, nullcontext
+import os
 from pathlib import Path
 import runpy
 from types import SimpleNamespace as NS
@@ -38,7 +39,66 @@ def Text(value):
               AsString=lambda: value, Set=Mock(return_value=True))
 
 
+class PreviewTests(unittest.TestCase):
+    def setUp(self):
+        """Use the real asset lookup and substitute bitmap decoding outside WPF."""
+        bundle = (LIB.parent / "FFE-pyRevit.tab/MEPTools.panel/ElectricalSingleLines.splitpushbutton"
+                  / "SLDBrowser.pushbutton")
+        tree = ast.parse((bundle / "script.py").read_text(encoding="utf-8"))
+        tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in ("GetPreviewFiles", "GetPreview")]
+        self.read = Mock(side_effect=lambda path: path)
+        api = dict(os=os, _PREVIEW_DIR=str(bundle / "support/previews"), _ReadPreview=self.read,
+                   Size=lambda w, h: (w, h))
+        exec(compile(tree, "script.py", "exec"), api)
+        self.preview = api["GetPreview"]
+        self.files = api["GetPreviewFiles"]()
+        self.symbol = Mock()
+        self.symbol.GetPreviewImage.return_value = None
+
+    def test_custom_type_wins_and_keeps_original_filename(self):
+        self.files["ffe_sld_ats.png"] = "generic"
+        for name in ("NORM", "EXIST", "EM", "DEMO"):
+            image = self.preview(self.symbol, "FFE_SLD_ATS", name.lower(), self.files, {})
+            self.assertEqual(Path(image).name, "FFE_SLD_ATS__" + name + ".png")
+        self.symbol.GetPreviewImage.assert_not_called()
+
+    def test_bad_type_falls_back_to_cached_family_then_revit(self):
+        files = {"family__a.png": "broken", "family.png": "shared"}
+        cache = {}
+        self.read.side_effect = [ValueError("invalid PNG"), "decoded"]
+        for name in ("A", "B", "A"):
+            self.assertEqual(self.preview(self.symbol, "Family", name, files, cache), "decoded")
+        self.assertEqual(self.read.call_count, 2)
+        self.symbol.GetPreviewImage.assert_not_called()
+        self.assertIsNone(self.preview(self.symbol, "Family", "B", {}, {}))
+        self.symbol.GetPreviewImage.assert_called_once()
+
+
 class RulesTests(unittest.TestCase):
+    def test_phase_rules_use_creation_and_demolition(self):
+        phase = RULES["PhaseType"]
+        self.assertEqual(phase("New", None), "NORM")
+        self.assertEqual(phase("New Construction", "New Construction"), "NORM")
+        self.assertEqual(phase("Existing", None), "EXIST")
+        self.assertEqual(phase("Existing", "Future"), "EXIST")
+        self.assertEqual(phase("Existing", "New"), "DEMO")
+        self.assertEqual(phase(" EXISTING ", " new construction "), "DEMO")
+        self.assertIsNone(phase("New Wing", "New"))
+        self.assertIsNone(phase(None, None))
+
+    def test_phase_choice_requires_a_match_or_a_generic_type(self):
+        choose = RULES["EquipmentType"]
+        options = ["demo", "EM", "EXIST", "NORM"]
+        self.assertEqual(choose(options, "DEMO"), "demo")
+        self.assertEqual(choose(options, "EXIST"), "EXIST")
+        self.assertEqual(choose(options, "NORM"), "NORM")
+        self.assertEqual(choose(options, None), "NORM")
+        self.assertEqual(choose(["Information"], "EXIST"), "Information")
+        self.assertIsNone(choose(["NORM", "EM"], "DEMO"))
+        self.assertIsNone(choose(["EXIST"], "NORM"))
+        self.assertIsNone(choose([], "EXIST"))
+
     def test_drafting_type_order_uses_only_loaded_names(self):
         order = RULES["DraftTypes"]
         self.assertEqual(order(["EM", "demo", "Bypass", "EXIST", "NORM", "ATS"]),
